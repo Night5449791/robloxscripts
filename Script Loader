@@ -34329,6 +34329,235 @@ do
 end
 
 
+-- Anti-Vehicle Despawn: ghost-seats vehicles with the dead local humanoid,
+-- using the seat-weld behavior from the supplied Auto Car script.
+do
+    local page = Frame:FindFirstChild("MainModsPage")
+    if page and not page:FindFirstChild("AntiVehicleDespawnToggle") then
+        local Players = game:GetService("Players")
+        local LocalPlayer = Players.LocalPlayer
+
+        local destroyed = false
+        local enabled = false
+        local generation = 0
+        local workerThread = nil
+        local protectedSeats = setmetatable({}, {__mode = "k"})
+        local retryAfter = setmetatable({}, {__mode = "k"})
+
+        local button = Instance.new("TextButton")
+        button.Name = "AntiVehicleDespawnToggle"
+        button.Size = UDim2.new(1, -16, 0, 20)
+        button.BackgroundColor3 = Color3.fromRGB(19, 9, 49)
+        button.BackgroundTransparency = 0.82
+        button.BorderSizePixel = 0
+        button.AutoButtonColor = false
+        button.FontFace = Font.new("rbxasset://fonts/families/RobotoCondensed.json", Enum.FontWeight.SemiBold, Enum.FontStyle.Normal)
+        button.TextColor3 = Color3.fromRGB(1, 244, 253)
+        button.TextStrokeColor3 = Color3.fromRGB(10, 5, 25)
+        button.TextStrokeTransparency = 0.28
+        button.TextXAlignment = Enum.TextXAlignment.Left
+        button.TextYAlignment = Enum.TextYAlignment.Center
+        button.TextSize = 13
+        button.Text = "Anti-Vehicle Despawn: OFF"
+        button.ZIndex = 33
+
+        local marker = Instance.new("Frame")
+        marker.Name = "JiggySelectionMarker"
+        marker.Size = UDim2.new(0, 5, 1, 0)
+        marker.BackgroundColor3 = Color3.fromRGB(0, 255, 255)
+        marker.BackgroundTransparency = 1
+        marker.BorderSizePixel = 0
+        marker.ZIndex = 34
+        marker.Parent = button
+
+        local outline = Instance.new("UIStroke")
+        outline.Name = "JiggySelectionOutline"
+        outline.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        outline.Color = Color3.fromRGB(0, 255, 255)
+        outline.Thickness = 1.5
+        outline.Transparency = 1
+        outline.Parent = button
+
+        button.MouseEnter:Connect(function()
+            marker.BackgroundTransparency = 0
+            outline.Transparency = 0
+        end)
+        button.MouseLeave:Connect(function()
+            marker.BackgroundTransparency = 1
+            outline.Transparency = 1
+        end)
+
+        local function updateButton()
+            button.Text = "Anti-Vehicle Despawn: " .. (enabled and "ON" or "OFF")
+        end
+
+        local function getChar()
+            local c = LocalPlayer.Character
+            if not c then return nil end
+            local h = c:FindFirstChildOfClass("Humanoid")
+            local hrp = c:FindFirstChild("HumanoidRootPart")
+            if h and hrp and h.Health > 0 then return c end
+            return nil
+        end
+
+        local function waitDeath(hum, timeout)
+            local deadline = os.clock() + (timeout or 5)
+            while hum.Parent and hum.Health > 0 and os.clock() < deadline do
+                task.wait(0.05)
+            end
+            return hum.Health <= 0 or not hum.Parent
+        end
+
+        local function hasLiveOccupant(seat)
+            local occupant = seat.Occupant
+            return occupant ~= nil and occupant.Parent ~= nil and occupant.Health > 0
+        end
+
+        local function getCreateSignal(seat)
+            local ok, signal = pcall(function() return seat.RemoteCreateSeatWeld end)
+            if ok and signal then return signal end
+            return nil
+        end
+
+        local function releaseSeat(seat)
+            if not seat or not seat.Parent or hasLiveOccupant(seat) then return end
+            if type(replicatesignal) ~= "function" then return end
+            pcall(function()
+                local signal = seat.RemoteDestroySeatWeld
+                if signal then replicatesignal(signal) end
+            end)
+        end
+
+        local function ghostSeatClosest()
+            if type(replicatesignal) ~= "function" then return false, nil, nil end
+            local char = getChar()
+            if not char then return false, nil, nil end
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if not hum or not hrp then return false, nil, nil end
+
+            local container = workspace:FindFirstChild("CarContainer")
+            if not container then return false, nil, nil end
+
+            local closest, closestSignal, closestDist = nil, nil, math.huge
+            local now = os.clock()
+            for _, car in ipairs(container:GetChildren()) do
+                local seat = car:FindFirstChild("VehicleSeat", true)
+                if seat
+                    and not protectedSeats[seat]
+                    and not hasLiveOccupant(seat)
+                    and (retryAfter[seat] or 0) <= now then
+                    local signal = getCreateSignal(seat)
+                    if signal then
+                        local dist = (seat.Position - hrp.Position).Magnitude
+                        if dist < closestDist then
+                            closest = seat
+                            closestSignal = signal
+                            closestDist = dist
+                        end
+                    end
+                end
+            end
+
+            if not closest then return false, nil, nil end
+            if not enabled or destroyed then return false, closest, nil end
+            hum.Health = 0
+            task.wait(0.05)
+            if not enabled or destroyed then return false, closest, hum end
+            local ok = pcall(replicatesignal, closestSignal, hum)
+            if ok then protectedSeats[closest] = true end
+            return ok, closest, hum
+        end
+
+        local function releaseProtectedSeats()
+            local seats = {}
+            for seat in pairs(protectedSeats) do
+                table.insert(seats, seat)
+            end
+            table.clear(protectedSeats)
+            table.clear(retryAfter)
+            for _, seat in ipairs(seats) do
+                releaseSeat(seat)
+            end
+        end
+
+        local function workerLoop(myGeneration)
+            while enabled and not destroyed and generation == myGeneration do
+                if not getChar() then
+                    task.wait(0.2)
+                    continue
+                end
+
+                local ok, seat, hum = ghostSeatClosest()
+                if ok and seat then
+                    if hum then waitDeath(hum, 5) end
+                    if enabled and not destroyed and generation == myGeneration then
+                        task.wait(1)
+                    end
+                else
+                    if seat and not protectedSeats[seat] then
+                        retryAfter[seat] = os.clock() + 2
+                    end
+                    task.wait(0.25)
+                end
+            end
+        end
+
+        local function setEnabled(value)
+            if destroyed then return end
+            value = value == true
+            if value == enabled then
+                updateButton()
+                return
+            end
+            if value and type(replicatesignal) ~= "function" then
+                warn("[Anti-Vehicle Despawn] replicatesignal is unavailable.")
+                enabled = false
+                updateButton()
+                return
+            end
+
+            enabled = value
+            generation += 1
+            if enabled then
+                local myGeneration = generation
+                workerThread = task.spawn(function() workerLoop(myGeneration) end)
+            else
+                releaseProtectedSeats()
+            end
+            updateButton()
+        end
+
+        -- Place after the current last Main Mods row; the final ordering pass
+        -- will sequence it with the other rows above Car Shield and Desync.
+        local y = 79
+        for _, child in ipairs(page:GetChildren()) do
+            if child:IsA("TextButton") and child.Name ~= "MainModsBack" then
+                y = math.max(y, child.Position.Y.Offset + math.max(child.Size.Y.Offset, 20))
+            end
+        end
+        button.Position = UDim2.fromOffset(8, y)
+
+        ydPreset.bindTracked("anti_vehicle_despawn", button, button.Activated, function()
+            setEnabled(not enabled)
+        end)
+        ydPreset.choice("anti_vehicle_despawn", function() return enabled end, setEnabled)
+
+        local function cleanup()
+            if destroyed then return end
+            destroyed = true
+            enabled = false
+            generation += 1
+            releaseProtectedSeats()
+        end
+        button.Destroying:Connect(cleanup)
+        y0ungDareMenuv45.Destroying:Connect(cleanup)
+
+        button.Parent = page
+        updateButton()
+    end
+end
+
 -- Final Main Mods row ordering: keep Car Shield visible and place Desync (GodMode)
 -- immediately beneath it after every feature/submenu has finished creating rows.
 do
@@ -34336,6 +34565,7 @@ do
     if mainPage then
         local carShield = mainPage:FindFirstChild("CarShieldToggle")
         local desyncGodMode = mainPage:FindFirstChild("DesyncGodModeButton")
+        local antiVehicleDespawn = mainPage:FindFirstChild("AntiVehicleDespawnToggle")
         if carShield and desyncGodMode then
             local rows = {}
             for _, child in ipairs(mainPage:GetChildren()) do
@@ -34343,6 +34573,7 @@ do
                     and child.Name ~= "MainModsBack"
                     and child ~= carShield
                     and child ~= desyncGodMode
+                    and child ~= antiVehicleDespawn
                     and child.Visible then
                     table.insert(rows, {button = child, y = child.Position.Y.Offset})
                 end
@@ -34351,10 +34582,17 @@ do
                 if a.y == b.y then return a.button.Name < b.button.Name end
                 return a.y < b.y
             end)
-            for i, entry in ipairs(rows) do
-                entry.button.Position = UDim2.fromOffset(8, 79 + (i - 1) * 20)
+            local startY = 79
+            if antiVehicleDespawn then
+                antiVehicleDespawn.Position = UDim2.fromOffset(8, 79)
+                antiVehicleDespawn.Visible = true
+                antiVehicleDespawn.Active = true
+                startY = 99
             end
-            local nextY = 79 + #rows * 20
+            for i, entry in ipairs(rows) do
+                entry.button.Position = UDim2.fromOffset(8, startY + (i - 1) * 20)
+            end
+            local nextY = startY + #rows * 20
             carShield.Position = UDim2.fromOffset(8, nextY)
             carShield.Visible = true
             carShield.Active = true
