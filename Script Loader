@@ -34329,10 +34329,339 @@ do
 end
 
 
+-- Spawn Car: supplied "Car Spawns a car and brings it to you.lua" integrated
+-- into Fun Mods as one action button.
+do
+    local page = Frame:FindFirstChild("FunModsPage")
+    if page and not page:FindFirstChild("SpawnCarToggle") then
+        local Players = game:GetService("Players")
+        local StarterGui = game:GetService("StarterGui")
+        local Storage = game:GetService("ReplicatedStorage")
+        local LocalPlayer = Players.LocalPlayer
+
+        local destroyed = false
+        local enabled = false
+        local generation = 0
+
+        local button = Instance.new("TextButton")
+        button.Name = "SpawnCarToggle"
+        button.Size = UDim2.new(1, -16, 0, 20)
+        button.BackgroundColor3 = Color3.fromRGB(19, 9, 49)
+        button.BackgroundTransparency = 0.82
+        button.BorderSizePixel = 0
+        button.AutoButtonColor = false
+        button.FontFace = Font.new("rbxasset://fonts/families/RobotoCondensed.json", Enum.FontWeight.SemiBold, Enum.FontStyle.Normal)
+        button.TextColor3 = Color3.fromRGB(1, 244, 253)
+        button.TextStrokeColor3 = Color3.fromRGB(10, 5, 25)
+        button.TextStrokeTransparency = 0.28
+        button.TextXAlignment = Enum.TextXAlignment.Left
+        button.TextYAlignment = Enum.TextYAlignment.Center
+        button.TextSize = 13
+        button.Text = "Spawn Vehicle"
+        button.ZIndex = 33
+
+        local marker = Instance.new("Frame")
+        marker.Name = "JiggySelectionMarker"
+        marker.Size = UDim2.new(0, 5, 1, 0)
+        marker.BackgroundColor3 = Color3.fromRGB(0, 255, 255)
+        marker.BackgroundTransparency = 1
+        marker.BorderSizePixel = 0
+        marker.ZIndex = 34
+        marker.Parent = button
+
+        local outline = Instance.new("UIStroke")
+        outline.Name = "JiggySelectionOutline"
+        outline.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        outline.Color = Color3.fromRGB(0, 255, 255)
+        outline.Thickness = 1.5
+        outline.Transparency = 1
+        outline.Parent = button
+
+        button.MouseEnter:Connect(function()
+            marker.BackgroundTransparency = 0
+            outline.Transparency = 0
+        end)
+        button.MouseLeave:Connect(function()
+            marker.BackgroundTransparency = 1
+            outline.Transparency = 1
+        end)
+
+        local function isActive(myGeneration)
+            return enabled and not destroyed and generation == myGeneration
+        end
+
+        local function notify(title, text, duration)
+            pcall(function()
+                StarterGui:SetCore("SendNotification", {
+                    Title = title or "Car",
+                    Text = text or "",
+                    Duration = duration or 3
+                })
+            end)
+        end
+
+        local function getch(myGeneration)
+            local ch = LocalPlayer.Character
+            if ch then return ch end
+            repeat task.wait(0.1) until LocalPlayer.Character or not isActive(myGeneration)
+            if not isActive(myGeneration) then return nil end
+            return LocalPlayer.Character
+        end
+
+        local function gethm(myGeneration)
+            local ch = getch(myGeneration)
+            if not ch then return nil end
+            local hm = ch:FindFirstChildOfClass("Humanoid")
+            if hm then return hm end
+            repeat task.wait() until ch:FindFirstChildOfClass("Humanoid") or not isActive(myGeneration) or not ch.Parent
+            if not isActive(myGeneration) then return nil end
+            return ch:FindFirstChildOfClass("Humanoid")
+        end
+
+        local function gethp(myGeneration)
+            local ch = getch(myGeneration)
+            if not ch then return nil end
+            local hp = ch:FindFirstChild("HumanoidRootPart")
+            if hp then return hp end
+            repeat task.wait() until ch:FindFirstChild("HumanoidRootPart") or not isActive(myGeneration) or not ch.Parent
+            if not isActive(myGeneration) then return nil end
+            return ch:FindFirstChild("HumanoidRootPart")
+        end
+
+        local function restorePlayer(hp, originalCFrame)
+            if hp and hp.Parent then
+                pcall(function() hp.CFrame = originalCFrame end)
+            end
+        end
+
+        local function getCarSpawners(buttonsFolder)
+            local spawners = {}
+            local seen = {}
+            for _, group in ipairs(buttonsFolder:GetChildren()) do
+                local part = group:FindFirstChild("Car Spawner")
+                if not part and group.Name == "Car Spawner" and group:IsA("BasePart") then
+                    part = group
+                end
+                if part and part:IsA("BasePart") and not seen[part] then
+                    seen[part] = true
+                    table.insert(spawners, part)
+                end
+            end
+            return spawners
+        end
+
+        local function sortSpawners(spawners, originPosition)
+            local blockedColor = Color3.fromRGB(33, 84, 185)
+            table.sort(spawners, function(a, b)
+                local aBlocked = a.Color == blockedColor
+                local bBlocked = b.Color == blockedColor
+                if aBlocked ~= bBlocked then return not aBlocked end
+                return (a.Position - originPosition).Magnitude < (b.Position - originPosition).Magnitude
+            end)
+        end
+
+        -- Original car spawn and bring-to-player behavior.
+        local function car(myGeneration)
+            local ch = getch(myGeneration)
+            if not ch then return false end
+            local hp = gethp(myGeneration)
+            local hm = gethm(myGeneration)
+            if not hp or not hm or not isActive(myGeneration) then return false end
+
+            local og = hp.CFrame
+            local originPosition = hp.Position
+            local remotes = Storage:FindFirstChild("Remotes")
+            local Event = remotes and remotes:FindFirstChild("InteractWithItem")
+            local container = workspace:FindFirstChild("CarContainer")
+            local prisonItems = workspace:FindFirstChild("Prison_ITEMS")
+            local buttonsFolder = prisonItems and prisonItems:FindFirstChild("buttons")
+            if not Event or not container or not buttonsFolder then
+                notify("Car", "Car spawner not found", 5)
+                return false
+            end
+
+            local spawners = getCarSpawners(buttonsFolder)
+            if #spawners == 0 then
+                notify("Car", "Car spawner not found", 5)
+                return false
+            end
+            sortSpawners(spawners, originPosition)
+
+            local existingCars = {}
+            for _, v in ipairs(container:GetChildren()) do
+                existingCars[v] = true
+            end
+
+            local newCar
+            local addedConnection = container.ChildAdded:Connect(function(v)
+                if not newCar and v:IsA("Model") and v.Name == "Squad" and not existingCars[v] then
+                    newCar = v
+                end
+            end)
+
+            for _, spawner in ipairs(spawners) do
+                if not isActive(myGeneration) then break end
+                if spawner.Parent then
+                    -- Brief warp to the spawner passes the server's InteractWithItem distance check.
+                    -- The player is restored to the saved position after the car spawns.
+                    hp.AssemblyLinearVelocity = Vector3.zero
+                    task.wait(0.05)
+                    hp.CFrame = CFrame.new(spawner.Position + Vector3.new(0, 3, 0))
+                    task.wait(0.2)
+                    if not isActive(myGeneration) then break end
+                    pcall(function() Event:InvokeServer(spawner) end)
+
+                    local deadline = os.clock() + 1.5
+                    repeat
+                        if newCar and newCar.Parent then break end
+                        task.wait(0.05)
+                    until os.clock() >= deadline or not isActive(myGeneration)
+                    if newCar and newCar.Parent then break end
+                end
+            end
+            if addedConnection then pcall(function() addedConnection:Disconnect() end) end
+
+            if not isActive(myGeneration) then
+                restorePlayer(hp, og)
+                return false
+            end
+            if not newCar or not newCar.Parent then
+                notify("Car", "No car spawner could spawn a car", 5)
+                restorePlayer(hp, og)
+                return false
+            end
+
+            local carModel = newCar
+            local body = carModel:WaitForChild("Body", 10)
+            if not body then
+                notify("Car", "No car body found", 5)
+                restorePlayer(hp, og)
+                return false
+            end
+
+            task.wait(0.5)
+            if not isActive(myGeneration) then
+                restorePlayer(hp, og)
+                return false
+            end
+
+            local seat = carModel:FindFirstChildWhichIsA("VehicleSeat", true) or carModel:FindFirstChildWhichIsA("Seat", true)
+            if not seat then
+                notify("Car", "No seat found", 5)
+                task.wait(1)
+                restorePlayer(hp, og)
+                return false
+            end
+
+            local main = body:FindFirstChild("Main")
+            if not main then
+                notify("Car", "No car chassis found", 5)
+                restorePlayer(hp, og)
+                return false
+            end
+
+            -- Move the whole model with PivotTo so the body, seats and wheels keep
+            -- their original spacing and stay upright and aligned.
+            local boxCFrame, boxSize = carModel:GetBoundingBox()
+            local currentMainCFrame = main.CFrame
+            local currentPivot = carModel:GetPivot()
+            local bottomOffsetY = (boxCFrame.Position.Y - boxSize.Y / 2) - currentMainCFrame.Position.Y
+            local feetY = og.Position.Y - (hm.HipHeight or 0) - hp.Size.Y / 2
+
+            local look = og.LookVector
+            local forward = Vector3.new(look.X, 0, look.Z)
+            if forward.Magnitude < 0.01 then forward = Vector3.new(0, 0, -1) end
+            forward = forward.Unit
+
+            local targetPosition = Vector3.new(og.Position.X, feetY - bottomOffsetY, og.Position.Z)
+            local targetMainCFrame = CFrame.lookAt(targetPosition, targetPosition + forward)
+            local targetPivot = targetMainCFrame * currentMainCFrame:Inverse() * currentPivot
+            local moved = pcall(function() carModel:PivotTo(targetPivot) end)
+            if not moved then
+                notify("Car", "Could not move the car", 5)
+                restorePlayer(hp, og)
+                return false
+            end
+
+            for _, v in pairs(carModel:GetDescendants()) do
+                if v:IsA("BasePart") then
+                    v.AssemblyLinearVelocity = Vector3.zero
+                    v.AssemblyAngularVelocity = Vector3.zero
+                end
+            end
+
+            task.wait(0.2)
+            if not isActive(myGeneration) then
+                restorePlayer(hp, og)
+                return false
+            end
+
+            local seat1
+            for _, v in pairs(body:GetChildren()) do
+                if v.Name == "VehicleSeat" then
+                    seat1 = v
+                end
+            end
+
+            if seat1 then
+                if not isActive(myGeneration) then
+                    restorePlayer(hp, og)
+                    return false
+                end
+                hp.CFrame = seat1.CFrame
+                task.wait(0.5)
+            else
+                notify("Car", "No seat found", 5)
+                task.wait(1)
+                return false
+            end
+            return true
+        end
+
+        local function triggerSpawn()
+            if destroyed then return end
+            enabled = true
+            generation += 1
+            local myGeneration = generation
+            task.spawn(function()
+                local ok, result = pcall(car, myGeneration)
+                if not ok then
+                    warn("[Spawn Car] " .. tostring(result))
+                end
+                if generation == myGeneration then
+                    enabled = false
+                end
+            end)
+        end
+
+        -- Place after the current last Fun Mods row.
+        local y = 79
+        for _, child in ipairs(page:GetChildren()) do
+            if child:IsA("TextButton") and child.Name ~= "FunModsBack" then
+                y = math.max(y, child.Position.Y.Offset + math.max(child.Size.Y.Offset, 20))
+            end
+        end
+        button.Position = UDim2.fromOffset(8, y)
+
+        ydPreset.bindTracked("spawn_car", button, button.Activated, triggerSpawn)
+
+        local function cleanup()
+            if destroyed then return end
+            destroyed = true
+            enabled = false
+            generation += 1
+        end
+        button.Destroying:Connect(cleanup)
+        y0ungDareMenuv45.Destroying:Connect(cleanup)
+
+        button.Parent = page
+    end
+end
+
 -- Anti-Vehicle Despawn: ghost-seats vehicles with the dead local humanoid,
 -- using the seat-weld behavior from the supplied Auto Car script.
 do
-    local page = Frame:FindFirstChild("MainModsPage")
+    local page = Frame:FindFirstChild("FunModsPage")
     if page and not page:FindFirstChild("AntiVehicleDespawnToggle") then
         local Players = game:GetService("Players")
         local LocalPlayer = Players.LocalPlayer
@@ -34342,6 +34671,7 @@ do
         local generation = 0
         local workerThread = nil
         local protectedSeats = setmetatable({}, {__mode = "k"})
+        local ignoredCars = setmetatable({}, {__mode = "k"})
         local retryAfter = setmetatable({}, {__mode = "k"})
 
         local button = Instance.new("TextButton")
@@ -34442,7 +34772,7 @@ do
             local closest, closestSignal, closestDist = nil, nil, math.huge
             local now = os.clock()
             for _, car in ipairs(container:GetChildren()) do
-                local seat = car:FindFirstChild("VehicleSeat", true)
+                local seat = not ignoredCars[car] and car:FindFirstChild("VehicleSeat", true)
                 if seat
                     and not protectedSeats[seat]
                     and not hasLiveOccupant(seat)
@@ -34475,6 +34805,7 @@ do
                 table.insert(seats, seat)
             end
             table.clear(protectedSeats)
+            table.clear(ignoredCars)
             table.clear(retryAfter)
             for _, seat in ipairs(seats) do
                 releaseSeat(seat)
@@ -34519,7 +34850,16 @@ do
 
             enabled = value
             generation += 1
+            table.clear(ignoredCars)
             if enabled then
+                -- Cars already on the map when the toggle turns on stay ignored.
+                -- Only cars spawned after this point are protected.
+                local container = workspace:FindFirstChild("CarContainer")
+                if container then
+                    for _, car in ipairs(container:GetChildren()) do
+                        ignoredCars[car] = true
+                    end
+                end
                 local myGeneration = generation
                 workerThread = task.spawn(function() workerLoop(myGeneration) end)
             else
@@ -34528,8 +34868,7 @@ do
             updateButton()
         end
 
-        -- Place after the current last Main Mods row; the final ordering pass
-        -- will sequence it with the other rows above Car Shield and Desync.
+        -- Place after the current last Fun Mods row.
         local y = 79
         for _, child in ipairs(page:GetChildren()) do
             if child:IsA("TextButton") and child.Name ~= "MainModsBack" then
@@ -34565,7 +34904,6 @@ do
     if mainPage then
         local carShield = mainPage:FindFirstChild("CarShieldToggle")
         local desyncGodMode = mainPage:FindFirstChild("DesyncGodModeButton")
-        local antiVehicleDespawn = mainPage:FindFirstChild("AntiVehicleDespawnToggle")
         if carShield and desyncGodMode then
             local rows = {}
             for _, child in ipairs(mainPage:GetChildren()) do
@@ -34573,7 +34911,6 @@ do
                     and child.Name ~= "MainModsBack"
                     and child ~= carShield
                     and child ~= desyncGodMode
-                    and child ~= antiVehicleDespawn
                     and child.Visible then
                     table.insert(rows, {button = child, y = child.Position.Y.Offset})
                 end
@@ -34582,17 +34919,10 @@ do
                 if a.y == b.y then return a.button.Name < b.button.Name end
                 return a.y < b.y
             end)
-            local startY = 79
-            if antiVehicleDespawn then
-                antiVehicleDespawn.Position = UDim2.fromOffset(8, 79)
-                antiVehicleDespawn.Visible = true
-                antiVehicleDespawn.Active = true
-                startY = 99
-            end
             for i, entry in ipairs(rows) do
-                entry.button.Position = UDim2.fromOffset(8, startY + (i - 1) * 20)
+                entry.button.Position = UDim2.fromOffset(8, 79 + (i - 1) * 20)
             end
-            local nextY = startY + #rows * 20
+            local nextY = 79 + #rows * 20
             carShield.Position = UDim2.fromOffset(8, nextY)
             carShield.Visible = true
             carShield.Active = true
