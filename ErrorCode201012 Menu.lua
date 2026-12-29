@@ -1103,6 +1103,7 @@ do
         actionRow(cfServer, "find_new_server", "Find New Server", function(label)
             if featureClick then featureClick("find_new_server", label) end
         end)
+        toggleRow(cfServer, "anti_afk", "Anti-AFK")
         closePanel(cfServer)
 
         -- Fit the window to its content. The window takes the size of the
@@ -3599,6 +3600,36 @@ do
             rejoinFailed()
         end
     end
+end
+
+-- ---------------------------------------------------------------------------
+-- Anti-AFK: original y0ungDare code (VirtualUser click on the Idled event).
+-- ---------------------------------------------------------------------------
+do
+    local ok, err = pcall(function()
+        local VirtualUser = game:GetService("VirtualUser")
+        local idleConnection = nil
+
+        local function stop()
+            if idleConnection then
+                idleConnection:Disconnect()
+                idleConnection = nil
+            end
+        end
+
+        onToggle.anti_afk = function(state)
+            stop()
+            if state then
+                idleConnection = LocalPlayer.Idled:Connect(function()
+                    pcall(function()
+                        VirtualUser:CaptureController()
+                        VirtualUser:ClickButton2(Vector2.new())
+                    end)
+                end)
+            end
+        end
+    end)
+    if not ok then warn("[Arsenic] Anti-AFK: " .. tostring(err)) end
 end
 
 -- ---------------------------------------------------------------------------
