@@ -22699,6 +22699,15 @@ local visuals = {container = y0ungDareMenuv45}
 local c4espCache = {}
 local trackedC4s = {}
 
+local function c4EspLabel(part)
+    local partName = part.Name:lower()
+    local parentName = part.Parent and part.Parent.Name:lower() or ""
+    if partName:find("detonator", 1, true) or parentName:find("detonator", 1, true) or partName == "handle" then
+        return "C4 Detonator"
+    end
+    return "C4"
+end
+
 local function makeC4Esp(c4Part)
     if c4espCache[c4Part] then return c4espCache[c4Part] end
 
@@ -22706,7 +22715,7 @@ local function makeC4Esp(c4Part)
     esp.Name = "C4ESP"
     esp.AlwaysOnTop = true
     esp.MaxDistance = 0 -- unlimited billboard rendering distance
-    esp.Size = UDim2.fromOffset(70, 34)
+    esp.Size = UDim2.fromOffset(120, 34)
     esp.StudsOffset = Vector3.new(0, 1, 0)
     esp.LightInfluence = 0
 
@@ -22720,7 +22729,7 @@ local function makeC4Esp(c4Part)
     label.TextColor3 = cfg.c4espcolor
     label.TextStrokeTransparency = 0.25
     label.TextStrokeColor3 = Color3.new(0, 0, 0)
-    label.Text = "C4"
+    label.Text = c4EspLabel(c4Part)
     label.Parent = esp
 
     local distLabel = Instance.new("TextLabel")
@@ -22772,6 +22781,15 @@ end
 ydConnect(workspace.DescendantAdded, onDescendantAdded)
 ydConnect(workspace.DescendantRemoving, onDescendantRemoving)
 
+local function c4IsHeld(part)
+    local model = part:FindFirstAncestorOfClass("Model")
+    while model do
+        if model:FindFirstChildOfClass("Humanoid") then return true end
+        model = model:FindFirstAncestorOfClass("Model")
+    end
+    return false
+end
+
 local function updateC4Esp()
     if not cfg.c4esp then
         for _, esp in pairs(c4espCache) do
@@ -22788,7 +22806,8 @@ local function updateC4Esp()
             local distance = root and (part.Position - root.Position).Magnitude or 0
             local maxDistance = tonumber(cfg.c4espmaxdist) or 0
 
-            if maxDistance <= 0 or distance <= maxDistance then
+            local hideC4 = c4EspLabel(part) == "C4" and c4IsHeld(part)
+            if (not hideC4) and (maxDistance <= 0 or distance <= maxDistance) then
                 local esp = makeC4Esp(part)
                 esp.Adornee = part
                 esp.Parent = visuals.container
