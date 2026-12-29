@@ -30,6 +30,44 @@ if tonumber(shared.y0ungDareAimSmooth) == nil then shared.y0ungDareAimSmooth = 1
 if tonumber(shared.y0ungDareAimMaxDistance) == nil then shared.y0ungDareAimMaxDistance = 1000 end
 if typeof(shared.y0ungDareMenuToggleKey) ~= "EnumItem" then shared.y0ungDareMenuToggleKey = Enum.KeyCode.F end
 
+-- HTTP GET helper: original y0ungDare code (game:HttpGet, then request fallbacks).
+local function ydHttpGet(url)
+    local errors = {}
+    local function attempt(name, fn)
+        local ok, result = pcall(fn)
+        if ok and type(result) == "string" and #result > 0 then return result end
+        errors[#errors + 1] = name .. ": " .. tostring(result)
+    end
+
+    local result = attempt("game:HttpGet", function() return game:HttpGet(url) end)
+    if result then return result end
+
+    local env = (getgenv and getgenv()) or _G
+    local requestFn = request
+        or http_request
+        or (env and (env.request or env.http_request))
+        or (syn and (syn.request or syn.http_request))
+        or (http and (http.request or http.http_request))
+    if type(requestFn) == "function" then
+        result = attempt("request", function()
+            local response = requestFn({Url = url, Method = "GET"})
+            if type(response) == "string" then return response end
+            if type(response) == "table" then
+                local status = tonumber(response.StatusCode or response.Status or response.status_code)
+                local body = response.Body or response.body
+                if status and (status < 200 or status >= 300) then
+                    error("HTTP " .. tostring(status))
+                end
+                return body
+            end
+            error("unsupported response")
+        end)
+        if result then return result end
+    end
+
+    error("HTTP GET unavailable/failed: " .. table.concat(errors, " | "), 2)
+end
+
 local featureToggle, featureChoice, featureClick
 
 -- A brand new ScreenGui for the new window (Sibling ZIndex so every child draws).
@@ -1057,6 +1095,15 @@ do
         actionRow(cfSettings, "save_settings", "Save Settings", savePreset)
         actionRow(cfSettings, "load_settings", "Load Settings", loadPreset)
         closePanel(cfSettings)
+
+        local cfServer = makePanel(CFG, COL2, 6, COL_W, "Server")
+        actionRow(cfServer, "rejoin_server", "Rejoin Server", function(label)
+            if featureClick then featureClick("rejoin_server", label) end
+        end)
+        actionRow(cfServer, "find_new_server", "Find New Server", function(label)
+            if featureClick then featureClick("find_new_server", label) end
+        end)
+        closePanel(cfServer)
 
         -- Fit the window to its content. The window takes the size of the
         -- largest tab, so no tab has empty space under or beside its panels.
@@ -3268,7 +3315,7 @@ do
         local hud = Instance.new("ScreenGui")
         hud.Name = "ErrorCode Status HUD"
         hud.ResetOnSpawn = false
-        hud.IgnoreGuiInset = true
+        hud.IgnoreGuiInset = false
         hud.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
         hud.DisplayOrder = 498
         hud.Parent = playerGui
@@ -3467,6 +3514,90 @@ onClick.unlock_fps = function()
         pcall(setfpscap, 999)
     else
         warn("[Unlock FPS] setfpscap is unavailable")
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Rejoin Server / Find New Server: original y0ungDare Menu Settings code.
+-- ---------------------------------------------------------------------------
+do
+    local HttpService = game:GetService("HttpService")
+    local TeleportService = game:GetService("TeleportService")
+    local StarterGui = game:GetService("StarterGui")
+    local hopBusy = false
+    local rejoinBusy = false
+    local rejoinFailedHandler = nil
+
+    local function hopNotify(message)
+        pcall(function()
+            StarterGui:SetCore("SendNotification", {Title = "Server Hop", Text = message, Duration = 3})
+        end)
+    end
+
+    -- Original TeleportInitFailed handler for the Rejoin button.
+    ydConnect(TeleportService.TeleportInitFailed, function(p)
+        if p == LocalPlayer and rejoinBusy and rejoinFailedHandler then
+            rejoinFailedHandler()
+        end
+    end)
+
+    -- Find New Server: original Server Hop.
+    onClick.find_new_server = function(label)
+        if hopBusy or rejoinBusy or (game.PlaceId ~= 155615604 and game.PlaceId ~= 135564683255158) then return end
+        hopBusy = true
+        if label then label.Text = "Finding Server..." end
+        hopNotify("Searching for another server...")
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local placeId, currentJob = game.PlaceId, game.JobId
+                local response = ydHttpGet("https://games.roblox.com/v1/games/" .. placeId .. "/servers/Public?sortOrder=Desc&limit=100&excludeFullGames=true")
+                local body = HttpService:JSONDecode(response)
+                local candidates = {}
+                if type(body) == "table" and type(body.data) == "table" then
+                    for _, server in ipairs(body.data) do
+                        if type(server) == "table" and type(server.id) == "string"
+                            and tonumber(server.playing) and tonumber(server.maxPlayers)
+                            and server.playing < server.maxPlayers and server.id ~= currentJob then
+                            table.insert(candidates, server.id)
+                        end
+                    end
+                end
+                if #candidates == 0 then
+                    hopNotify("No other available servers found.")
+                    return
+                end
+                TeleportService:TeleportToPlaceInstance(placeId, candidates[math.random(1, #candidates)], LocalPlayer)
+            end)
+            if not ok then
+                warn("[Server Hop] Failed:", err)
+                hopNotify("Server hop failed. Check console.")
+            end
+            if label and label.Parent then label.Text = "Find New Server" end
+            hopBusy = false
+        end)
+    end
+
+    -- Rejoin Server: original code, rejoins the current server instance.
+    onClick.rejoin_server = function(label)
+        if rejoinBusy or hopBusy then return end
+        rejoinBusy = true
+        if label then label.Text = "Rejoining..." end
+        local function rejoinFailed()
+            if label then label.Text = "Rejoin Failed" end
+            task.delay(2, function()
+                if label and label.Parent then label.Text = "Rejoin Server" end
+                rejoinBusy = false
+            end)
+        end
+        rejoinFailedHandler = rejoinFailed
+        local ok, err = pcall(function()
+            assert(game.JobId ~= "", "No current server instance")
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+        end)
+        if not ok then
+            warn("[Rejoin Server] Failed:", err)
+            rejoinFailed()
+        end
     end
 end
 
