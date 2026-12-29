@@ -1074,6 +1074,7 @@ do
 
         local msMovement = makePanel(MIS, COL2, 6 + msStatusH + PANEL_GAP, COL_W, "Movement")
         toggleRow(msMovement, "auto_sprint", "Auto Sprint")
+        toggleRow(msMovement, "speed_walk", "Speedwalk")
         toggleRow(msMovement, "infinite_jump", "Infinite Jump Stamina")
         closePanel(msMovement)
 
@@ -3678,6 +3679,65 @@ do
         end)
     end)
     if not ok then warn("[Arsenic] Auto Sprint: " .. tostring(err)) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Speedwalk: original y0ungDare code (SpeedRun.SpeedController).
+-- ---------------------------------------------------------------------------
+do
+    local ok, err = pcall(function()
+        local FAST_SPEED = 50
+        local enabled = false
+        local humanoid
+        local normalSpeed
+        local speedConnection
+
+        local function applySpeed()
+            if not humanoid or not humanoid.Parent then return end
+            if enabled then
+                if humanoid.WalkSpeed ~= FAST_SPEED then
+                    humanoid.WalkSpeed = FAST_SPEED
+                end
+            elseif normalSpeed then
+                humanoid.WalkSpeed = normalSpeed
+            end
+        end
+
+        local function onCharacterAdded(character)
+            if speedConnection then
+                speedConnection:Disconnect()
+                speedConnection = nil
+            end
+            humanoid = character:WaitForChild("Humanoid")
+            normalSpeed = humanoid.WalkSpeed
+            speedConnection = humanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+                if enabled then
+                    applySpeed()
+                else
+                    normalSpeed = humanoid.WalkSpeed
+                end
+            end)
+            if enabled then applySpeed() end
+        end
+
+        ydConnect(LocalPlayer.CharacterAdded, onCharacterAdded)
+        if LocalPlayer.Character then
+            task.spawn(onCharacterAdded, LocalPlayer.Character)
+        end
+
+        onToggle.speed_walk = function(state)
+            if state then
+                if humanoid and humanoid.Parent then
+                    normalSpeed = humanoid.WalkSpeed
+                end
+                enabled = true
+            else
+                enabled = false
+            end
+            applySpeed()
+        end
+    end)
+    if not ok then warn("[Arsenic] Speedwalk: " .. tostring(err)) end
 end
 
 -- ---------------------------------------------------------------------------
