@@ -15906,6 +15906,460 @@ do
             end
         end
 
+        -- KOK-V2 detectors (invisibility + aim) added into Cheat Detector.
+        local kox = { connections = {} }
+        function kox.connect(sig, fn)
+            if not sig then return end
+            local ok, conn = pcall(function() return sig:Connect(fn) end)
+            if ok and conn then table.insert(kox.connections, conn) end
+        end
+        function kox.drop()
+            for _, conn in ipairs(kox.connections) do pcall(function() conn:Disconnect() end) end
+            table.clear(kox.connections)
+            kox.iv = nil
+            kox.aim = nil
+            kox.extra = nil
+        end
+        function kox.pname(plr)
+            if not plr then return 'Unknown' end
+            if plr.DisplayName and plr.DisplayName ~= '' then return plr.DisplayName end
+            return plr.Name or 'Unknown'
+        end
+        function kox.notify(text)
+            if not enabled then return end
+            local msg = 'This player may be cheating! (' .. text .. ')'
+            warn('[CheatDetector] ' .. msg)
+            showAlert(msg)
+        end
+        function kox.startInvis()
+            local list = {}
+            for _, id in ipairs({
+                "http://www.roblox.com/asset/?id=125750702", "http://www.roblox.com/asset/?id=128777973",
+                "http://www.roblox.com/asset/?id=128853357", "http://www.roblox.com/asset/?id=129423030",
+                "http://www.roblox.com/asset/?id=129423131", "http://www.roblox.com/asset/?id=129967390",
+                "http://www.roblox.com/asset/?id=129967478", "http://www.roblox.com/asset/?id=178130996",
+                "http://www.roblox.com/asset/?id=180426354", "http://www.roblox.com/asset/?id=180435571",
+                "http://www.roblox.com/asset/?id=180435792", "http://www.roblox.com/asset/?id=180436148",
+                "http://www.roblox.com/asset/?id=180436334", "http://www.roblox.com/asset/?id=182393478",
+                "http://www.roblox.com/asset/?id=182435998", "http://www.roblox.com/asset/?id=182436842",
+                "http://www.roblox.com/asset/?id=182436935", "http://www.roblox.com/asset/?id=182491037",
+                "http://www.roblox.com/asset/?id=182491065", "http://www.roblox.com/asset/?id=182491248",
+                "http://www.roblox.com/asset/?id=182491277", "http://www.roblox.com/asset/?id=182491368",
+                "http://www.roblox.com/asset/?id=182491423", "rbxassetid://279227693", "rbxassetid://279229192",
+                "rbxassetid://287112271", "rbxassetid://388723916", "rbxassetid://388726667",
+                "rbxassetid://389472570", "rbxassetid://405194080", "rbxassetid://405212265",
+                "rbxassetid://481088553", "rbxassetid://148840371", "rbxassetid://481089053",
+                "rbxassetid://484200742", "rbxassetid://484926359", "rbxassetid://83690472549256",
+                "rbxassetid://107176344504758", "rbxassetid://111090572475133", "rbxassetid://113267949064300",
+                "rbxassetid://131326339350805",
+            }) do
+                list[id] = true
+            end
+            pcall(function()
+                local storage = game:GetService('ReplicatedStorage')
+                for _, desc in ipairs(storage:GetDescendants()) do
+                    if desc:IsA('Animation') and desc.AnimationId and desc.AnimationId ~= '' then
+                        list[desc.AnimationId] = true
+                    end
+                end
+            end)
+            local iv = { tracked = {}, cooldown = {}, list = list }
+            kox.iv = iv
+            local function canAlert(plr)
+                local key = tostring(plr.UserId or plr.Name)
+                local now = os.clock()
+                local last = iv.cooldown[key]
+                if last and now - last < 15 then return false end
+                iv.cooldown[key] = now
+                return true
+            end
+            local function onAnim(track, plr)
+                if not enabled or kox.iv ~= iv then return end
+                local anim = track and track.Animation
+                local id = anim and tostring(anim.AnimationId or '') or ''
+                if id ~= '' and not iv.list[id] and canAlert(plr) then
+                    kox.notify('Invisible: ' .. kox.pname(plr))
+                end
+            end
+            local function bindChar(char, plr)
+                if not (enabled and kox.iv == iv and char) then return end
+                local hum = char:FindFirstChildOfClass('Humanoid') or char:WaitForChild('Humanoid', 5)
+                if not hum then return end
+                kox.connect(hum.Died, function()
+                    iv.cooldown[tostring(plr.UserId or plr.Name)] = nil
+                end)
+                local animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 5)
+                if animator then
+                    kox.connect(animator.AnimationPlayed, function(track) onAnim(track, plr) end)
+                    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                        task.spawn(onAnim, track, plr)
+                    end
+                end
+            end
+            local function bindPlr(plr)
+                if plr == localPlayer or iv.tracked[plr] then return end
+                iv.tracked[plr] = true
+                if plr.Character then task.defer(bindChar, plr.Character, plr) end
+                kox.connect(plr.CharacterAdded, function(char) bindChar(char, plr) end)
+            end
+            for _, plr in ipairs(Players:GetPlayers()) do bindPlr(plr) end
+            kox.connect(Players.PlayerAdded, bindPlr)
+        end
+        function kox.hpAt(aim, uid, age)
+            local rec = aim.hp[uid]
+            if not rec or rec.Count <= 0 then return nil end
+            local cutoff = tick() - (tonumber(age) or 0)
+            local newest = nil
+            for i = 0, rec.Count - 1 do
+                local idx = (rec.Cursor - i - 1) % aim.hpsmpcap + 1
+                local sample = rec.Samples[idx]
+                if sample then
+                    if sample.t <= cutoff then return sample.hp end
+                    newest = sample
+                end
+            end
+            return newest and newest.hp or nil
+        end
+        function kox.shooter(aim, origin)
+            local distLimit = aim.shootrange * aim.shootrange
+            local best, found = math.huge, nil
+            for _, plr in ipairs(Players:GetPlayers()) do
+                local char = plr.Character
+                local root = char and char:FindFirstChild('HumanoidRootPart')
+                if root and char:FindFirstChildOfClass('Humanoid') then
+                    local delta = root.Position - origin
+                    local dot = delta:Dot(delta)
+                    if dot < best and dot <= distLimit then
+                        best, found = dot, plr
+                    end
+                end
+            end
+            return found, best
+        end
+        function kox.victimNear(aim, shooterPlr, impact)
+            local limit = aim.hitrange * aim.hitrange
+            local best, found = math.huge, nil
+            for _, other in ipairs(Players:GetPlayers()) do
+                if other ~= shooterPlr then
+                    local char = other.Character
+                    if char then
+                        local root = char:FindFirstChild('HumanoidRootPart')
+                        local head = char:FindFirstChild('Head')
+                        local torso = char:FindFirstChild('Torso') or char:FindFirstChild('UpperTorso')
+                        if root and head and torso then
+                            local dh = impact - head.Position
+                            local dt = impact - torso.Position
+                            local dr = impact - root.Position
+                            local d = math.min(dh:Dot(dh), dt:Dot(dt), dr:Dot(dr))
+                            if d < best and d <= limit then
+                                best, found = d, other
+                            end
+                        end
+                    end
+                end
+            end
+            return found
+        end
+        function kox.startAim()
+            local storage = game:GetService('ReplicatedStorage')
+            local gunFolder = storage:FindFirstChild('GunRemotes')
+            local ev = gunFolder and (gunFolder:FindFirstChild('Replicate') or gunFolder:FindFirstChild('ReplicateEvent') or gunFolder:FindFirstChild('ShootEvent'))
+            local aim = {
+                hp = {}, track = {}, count = {}, cd = {},
+                ac = { min = 3, head = 0.8, torso = 0.8, dist = 19, headr = 1.5, torsor = 1.5, cool = 2.2, reset = 50 },
+                shootrange = 14, hitrange = 7, hpsmpcap = 64,
+            }
+            kox.aim = aim
+            local function recordHp(plr, char, hp)
+                hp = tonumber(hp)
+                if not hp then return end
+                local key = tostring(plr.UserId)
+                local rec = aim.hp[key]
+                if rec then
+                    if rec.Character ~= char then
+                        rec.Character, rec.Cursor, rec.Count, rec.LastHealth = char, 0, 0, nil
+                    end
+                else
+                    rec = { Samples = {}, Cursor = 0, Count = 0, Character = char, LastHealth = nil }
+                    aim.hp[key] = rec
+                end
+                if rec.LastHealth == hp and rec.Count > 0 then return end
+                local cursor = rec.Cursor % aim.hpsmpcap + 1
+                local item = rec.Samples[cursor]
+                if not item then item = {}; rec.Samples[cursor] = item end
+                item.t = tick()
+                item.hp = hp
+                rec.Cursor = cursor
+                rec.Count = math.min(rec.Count + 1, aim.hpsmpcap)
+                rec.LastHealth = hp
+            end
+            local function hookPlr(plr)
+                local function onChar(char)
+                    task.spawn(function()
+                        local hum = char:WaitForChild('Humanoid', 8)
+                        if not hum or plr.Parent ~= Players or plr.Character ~= char or kox.aim ~= aim then return end
+                        recordHp(plr, char, hum.Health)
+                        kox.connect(hum.HealthChanged, function(hp)
+                            if kox.aim == aim and plr.Parent == Players and plr.Character == char then
+                                recordHp(plr, char, hp)
+                            end
+                        end)
+                    end)
+                end
+                if plr.Character then task.spawn(onChar, plr.Character) end
+                kox.connect(plr.CharacterAdded, onChar)
+            end
+            for _, plr in ipairs(Players:GetPlayers()) do hookPlr(plr) end
+            kox.connect(Players.PlayerAdded, hookPlr)
+            local function alertAim(plr, text, victim, ratio)
+                if not enabled or kox.aim ~= aim or not plr then return end
+                local uid = tostring(plr.UserId)
+                local now = tick()
+                local cdKey = uid .. ':' .. tostring(text)
+                if aim.cd[cdKey] and now - aim.cd[cdKey] < aim.ac.cool then return end
+                aim.cd[cdKey] = now
+                aim.count[uid] = (aim.count[uid] or 0) + 1
+                local prefix = aim.count[uid] >= 3 and '[x3] ' or ''
+                local msg = prefix .. text .. ': ' .. kox.pname(plr)
+                if victim then msg = msg .. ' vs ' .. kox.pname(victim) end
+                if ratio then msg = msg .. string.format(' (%.2f)', ratio) end
+                kox.notify(msg)
+            end
+            if ev then
+                kox.connect(ev.OnClientEvent, function(arg)
+                    if not enabled or kox.aim ~= aim or typeof(arg) ~= 'table' then return end
+                    for _, entry in ipairs(arg) do
+                        local origin, impact = entry[1], entry[2]
+                        if typeof(origin) == 'Vector3' and typeof(impact) == 'Vector3' then
+                            local found, distSq = kox.shooter(aim, origin)
+                            if found and found ~= localPlayer and distSq and distSq < 100 then
+                                local victim = kox.victimNear(aim, found, impact)
+                                local key = tostring(found.UserId)
+                                local rec = aim.track[key]
+                                if not rec then
+                                    rec = { total = 0, head = 0, torso = 0 }
+                                    aim.track[key] = rec
+                                end
+                                local headFlag, torsoFlag, hitVictim = false, false, nil
+                                if victim and victim ~= found and victim.Character then
+                                    local char = victim.Character
+                                    local head = char:FindFirstChild('Head')
+                                    local torso = char:FindFirstChild('Torso') or char:FindFirstChild('UpperTorso')
+                                    local hum = char:FindFirstChildOfClass('Humanoid')
+                                    if head and torso and hum then
+                                        local hpHit = kox.hpAt(aim, tostring(victim.UserId), 0.003)
+                                        if hpHit and hum.Health < hpHit then
+                                            local dh = impact - head.Position
+                                            local dt = impact - torso.Position
+                                            local oh = origin - head.Position
+                                            local ot = origin - torso.Position
+                                            local headR2 = aim.ac.headr * aim.ac.headr
+                                            local torsoR2 = aim.ac.torsor * aim.ac.torsor
+                                            local dist2 = aim.ac.dist * aim.ac.dist
+                                            if dh:Dot(dh) < headR2 then
+                                                if oh:Dot(oh) > dist2 then
+                                                    headFlag, hitVictim = true, victim
+                                                elseif dt:Dot(dt) < torsoR2 and dist2 < ot:Dot(ot) then
+                                                    torsoFlag, hitVictim = true, victim
+                                                end
+                                            elseif dt:Dot(dt) < torsoR2 and dist2 < ot:Dot(ot) then
+                                                torsoFlag, hitVictim = true, victim
+                                            end
+                                        end
+                                    end
+                                end
+                                rec.total = rec.total + 1
+                                if headFlag then rec.head = rec.head + 1 end
+                                if torsoFlag then rec.torso = rec.torso + 1 end
+                                if rec.total >= aim.ac.min then
+                                    local headRatio = rec.head / rec.total
+                                    local torsoRatio = rec.torso / rec.total
+                                    if headRatio >= aim.ac.head then
+                                        alertAim(found, 'Possible Aimbot', hitVictim, headRatio)
+                                        rec.total, rec.head, rec.torso = 0, 0, 0
+                                    elseif torsoRatio >= aim.ac.torso then
+                                        alertAim(found, 'Possible Aimlock', hitVictim, torsoRatio)
+                                        rec.total, rec.head, rec.torso = 0, 0, 0
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+            task.spawn(function()
+                while alive and enabled and kox.aim == aim and gui.Parent do
+                    task.wait(aim.ac.reset)
+                    if kox.aim ~= aim then break end
+                    aim.track = {}
+                end
+            end)
+        end
+
+        function kox.startExtra()
+            local extra = { track = {}, silent = {}, aimbot = {}, desync = {}, ghost = {}, cd = {} }
+            kox.extra = extra
+            local storage = game:GetService('ReplicatedStorage')
+            local gunFolder = storage:FindFirstChild('GunRemotes')
+            local ev = gunFolder and (gunFolder:FindFirstChild('Replicate') or gunFolder:FindFirstChild('ReplicateEvent') or gunFolder:FindFirstChild('ShootEvent'))
+            local function flat(v)
+                local f = Vector3.new(v.X, 0, v.Z)
+                if f.Magnitude > 0.001 then return f.Unit end
+                return nil
+            end
+            local function cooldown(key, now)
+                if extra.cd[key] and now - extra.cd[key] <= 10 then return false end
+                extra.cd[key] = now
+                return true
+            end
+            local function onShot(arg)
+                if not enabled or kox.extra ~= extra or typeof(arg) ~= 'table' then return end
+                local aim = kox.aim
+                if not aim then return end
+                for _, entry in ipairs(arg) do
+                    local origin, impact = entry[1], entry[2]
+                    if typeof(origin) == 'Vector3' and typeof(impact) == 'Vector3' then
+                        local found, distSq = kox.shooter(aim, origin)
+                        local now = os.clock()
+                        if found and found ~= localPlayer and distSq and distSq < 100 then
+                            local victim = kox.victimNear(aim, found, impact)
+                            if victim and victim ~= found and victim.Character then
+                                local vchar = victim.Character
+                                local head = vchar:FindFirstChild('Head')
+                                local torso = vchar:FindFirstChild('Torso') or vchar:FindFirstChild('UpperTorso')
+                                local hum = vchar:FindFirstChildOfClass('Humanoid')
+                                local sroot = found.Character and found.Character:FindFirstChild('HumanoidRootPart')
+                                if head and torso and hum and sroot then
+                                    local old = kox.hpAt(aim, tostring(victim.UserId), 0.003)
+                                    local dh = impact - head.Position
+                                    local dt = impact - torso.Position
+                                    local bodyHit = dh:Dot(dh) < 2.25 or dt:Dot(dt) < 2.25
+                                    if bodyHit and old and hum.Health < old then
+                                        local look = flat(sroot.CFrame.LookVector)
+                                        local dir = flat(impact - sroot.Position)
+                                        if look and dir then
+                                            local ang = math.deg(math.acos(math.clamp(look:Dot(dir), -1, 1)))
+                                            local uid = tostring(found.UserId)
+                                            local srec = extra.silent[uid]
+                                            if not srec then srec = { total = 0, bad = 0 }; extra.silent[uid] = srec end
+                                            srec.total = srec.total + 1
+                                            if ang > 35 then srec.bad = srec.bad + 1 end
+                                            local arec = extra.aimbot[uid]
+                                            if not arec then arec = { total = 0, good = 0 }; extra.aimbot[uid] = arec end
+                                            arec.total = arec.total + 1
+                                            local trec = extra.track[found]
+                                            if ang < 25 and trec and trec.snapT and now - trec.snapT <= 0.35 then
+                                                arec.good = arec.good + 1
+                                            end
+                                            if srec.total >= 3 then
+                                                local ratio = srec.bad / srec.total
+                                                if ratio >= 0.7 and cooldown(uid .. ':silent', now) then
+                                                    kox.notify(string.format('Silent Aimbot: %s (%.2f)', kox.pname(found), ratio))
+                                                end
+                                                if ratio >= 0.7 or srec.total >= 6 then srec.total, srec.bad = 0, 0 end
+                                            end
+                                            if arec.total >= 3 then
+                                                local ratio = arec.good / arec.total
+                                                if ratio >= 0.7 and cooldown(uid .. ':aimbot', now) then
+                                                    kox.notify(string.format('Aimbot: %s (%.2f)', kox.pname(found), ratio))
+                                                end
+                                                if ratio >= 0.7 or arec.total >= 6 then arec.total, arec.good = 0, 0 end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        elseif not found then
+                            -- Shot that damaged a body, but no player body sits near the shot origin.
+                            local sroot = localPlayer.Character and localPlayer.Character:FindFirstChild('HumanoidRootPart')
+                            if not sroot or (origin - sroot.Position).Magnitude > 25 then
+                                local victim = kox.victimNear(aim, nil, impact)
+                                if victim and victim.Character then
+                                    local vchar = victim.Character
+                                    local head = vchar:FindFirstChild('Head')
+                                    local torso = vchar:FindFirstChild('Torso') or vchar:FindFirstChild('UpperTorso')
+                                    local hum = vchar:FindFirstChildOfClass('Humanoid')
+                                    if head and torso and hum then
+                                        local old = kox.hpAt(aim, tostring(victim.UserId), 0.003)
+                                        local dh = impact - head.Position
+                                        local dt = impact - torso.Position
+                                        local bodyHit = dh:Dot(dh) < 2.25 or dt:Dot(dt) < 2.25
+                                        if bodyHit and old and hum.Health < old then
+                                            local vid = tostring(victim.UserId)
+                                            extra.ghost[vid] = (extra.ghost[vid] or 0) + 1
+                                            if extra.ghost[vid] >= 2 then
+                                                extra.ghost[vid] = 0
+                                                if cooldown('ghost:' .. vid, now) then
+                                                    kox.notify('Desync (hidden shot): hit ' .. kox.pname(victim))
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if ev then kox.connect(ev.OnClientEvent, onShot) end
+            kox.connect(Players.PlayerRemoving, function(plr)
+                local uid = tostring(plr.UserId)
+                extra.track[plr] = nil
+                extra.silent[uid] = nil
+                extra.aimbot[uid] = nil
+                extra.desync[uid] = nil
+                extra.ghost[uid] = nil
+            end)
+            task.spawn(function()
+                while alive and enabled and kox.extra == extra and gui.Parent do
+                    local now = os.clock()
+                    for _, plr in ipairs(Players:GetPlayers()) do
+                        if plr ~= localPlayer then
+                            local char = plr.Character
+                            local root = char and char:FindFirstChild('HumanoidRootPart')
+                            local hum = char and char:FindFirstChildOfClass('Humanoid')
+                            local rec = extra.track[plr]
+                            if not rec then rec = {}; extra.track[plr] = rec end
+                            if root and hum and hum.Health > 0 then
+                                local pos = root.Position
+                                local uid = tostring(plr.UserId)
+                                local look = flat(root.CFrame.LookVector)
+                                if look then
+                                    if rec.look and rec.lookT and now - rec.lookT <= 0.2 and rec.look:Dot(look) < 0.6428 then
+                                        rec.snapT = now
+                                    end
+                                    rec.look, rec.lookT = look, now
+                                end
+                                local badPos = pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z
+                                    or pos.Y < -400 or math.abs(pos.X) > 5000 or math.abs(pos.Z) > 5000
+                                local flick = false
+                                if not badPos then
+                                    if rec.flip and now - rec.flipT <= 2 and (pos - rec.flip).Magnitude < 15 then
+                                        flick = true
+                                        rec.flip = nil
+                                    elseif rec.pos and now - rec.posT <= 0.5 and (pos - rec.pos).Magnitude > 60 then
+                                        rec.flip, rec.flipT = rec.pos, now
+                                    end
+                                    rec.pos, rec.posT = pos, now
+                                end
+                                if badPos or flick then
+                                    extra.desync[uid] = (extra.desync[uid] or 0) + 1
+                                    if extra.desync[uid] >= 3 then
+                                        extra.desync[uid] = 0
+                                        if cooldown(uid .. ':desync', now) then
+                                            kox.notify('Desync: ' .. kox.pname(plr))
+                                        end
+                                    end
+                                end
+                            else
+                                rec.look, rec.lookT, rec.pos, rec.posT, rec.flip = nil, nil, nil, nil, nil
+                            end
+                        end
+                    end
+                    task.wait(0.05)
+                end
+            end)
+        end
         local button = Instance.new('TextButton')
         button.Name = 'CheatDetectorToggle'
         button.AnchorPoint = Vector2.new(0, 0)
@@ -15936,10 +16390,17 @@ do
             generation += 1
             reset()
             refresh()
+            kox.drop()
             if not enabled then
                 hideAlert()
                 return
             end
+            local okInvis, errInvis = pcall(kox.startInvis)
+            if not okInvis then warn('[CheatDetector] Invisibility detector failed: ' .. tostring(errInvis)) end
+            local okAim, errAim = pcall(kox.startAim)
+            if not okAim then warn('[CheatDetector] Aim detector failed: ' .. tostring(errAim)) end
+            local okExtra, errExtra = pcall(kox.startExtra)
+            if not okExtra then warn('[CheatDetector] Silent aim / aimbot / desync detector failed: ' .. tostring(errExtra)) end
             local current = generation
             task.spawn(function()
                 while alive and enabled and current == generation and gui.Parent do
@@ -15949,6 +16410,7 @@ do
                         if current == generation and alive then
                             enabled = false
                             hideAlert()
+                            kox.drop()
                             reset()
                             refresh()
                         end
@@ -15963,6 +16425,7 @@ do
             enabled = false
             generation += 1
             cancelAlertTweens()
+            kox.drop()
             leaving:Disconnect()
             reset()
         end)
