@@ -7881,9 +7881,32 @@ do
     killFeedButton.ZIndex = 52
     attachHover(killFeedButton)
 
+    local function killFeedResolve(name)
+        local text = tostring(name or "")
+        local player = killFeedPlayers:FindFirstChild(text)
+        if player then return player end
+        local lower = string.lower(text)
+        if lower == "" then return nil end
+        for _, p in ipairs(killFeedPlayers:GetPlayers()) do
+            if string.lower(p.Name) == lower or string.lower(p.DisplayName) == lower then
+                return p
+            end
+        end
+        return nil
+    end
     local function killFeedTeamColor(name)
-        local player = killFeedPlayers:FindFirstChild(name)
+        local player = killFeedResolve(name)
         return player and player.TeamColor and player.TeamColor.Color or Color3.fromRGB(235,235,235)
+    end
+    local function killFeedLabel(name)
+        local player = killFeedResolve(name)
+        if player then
+            if player.DisplayName ~= "" and player.DisplayName ~= player.Name then
+                return player.DisplayName .. " (@" .. player.Name .. ")"
+            end
+            return "@" .. player.Name
+        end
+        return tostring(name or "?")
     end
     local function killFeedFindName(raw)
         local found, bestLength, lower = nil, 0, string.lower(tostring(raw))
@@ -7960,9 +7983,9 @@ do
         horizontal.Padding = UDim.new(0, 6)
         horizontal.Parent = inner
         if killer then
-            killFeedText(inner, killer, killFeedTeamColor(killer))
+            killFeedText(inner, killFeedLabel(killer), killFeedTeamColor(killer))
             killFeedText(inner, "💀", Color3.fromRGB(235,245,255))
-            killFeedText(inner, victim, killFeedTeamColor(victim))
+            killFeedText(inner, killFeedLabel(victim), killFeedTeamColor(victim))
         else
             killFeedText(inner, raw, Color3.fromRGB(235,235,235), 12)
         end
