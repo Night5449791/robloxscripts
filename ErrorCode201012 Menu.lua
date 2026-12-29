@@ -1070,7 +1070,12 @@ do
             if featureClick then featureClick("unlock_fps") end
             setStatus("Unlock FPS.")
         end)
-        closePanel(msStatus)
+        local msStatusH = closePanel(msStatus).Size.Y.Offset
+
+        local msMovement = makePanel(MIS, COL2, 6 + msStatusH + PANEL_GAP, COL_W, "Movement")
+        toggleRow(msMovement, "auto_sprint", "Auto Sprint")
+        toggleRow(msMovement, "infinite_jump", "Infinite Jump Stamina")
+        closePanel(msMovement)
 
         -- ------------------------------------------------------------------
         -- EXPLOITS tab: original Anti-Kick codes.
@@ -3630,6 +3635,146 @@ do
         end
     end)
     if not ok then warn("[Arsenic] Anti-AFK: " .. tostring(err)) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Auto Sprint: original y0ungDare code (Heartbeat loop sets WalkSpeed to 25).
+-- ---------------------------------------------------------------------------
+do
+    local ok, err = pcall(function()
+        local autoSprintEnabled = false
+        local autoSprintSpeeds = setmetatable({}, {__mode = "k"})
+
+        local function stopAutoSprint()
+            autoSprintEnabled = false
+            for humanoid, previousSpeed in pairs(autoSprintSpeeds) do
+                if humanoid.Parent then
+                    pcall(function() humanoid.WalkSpeed = previousSpeed end)
+                end
+                autoSprintSpeeds[humanoid] = nil
+            end
+        end
+
+        onToggle.auto_sprint = function(state)
+            if state then
+                autoSprintEnabled = true
+            else
+                stopAutoSprint()
+            end
+        end
+
+        ydConnect(RunService.Heartbeat, function()
+            if not autoSprintEnabled then return end
+            local character = LocalPlayer.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if humanoid and humanoid.Health > 0 then
+                if autoSprintSpeeds[humanoid] == nil then
+                    autoSprintSpeeds[humanoid] = humanoid.WalkSpeed
+                end
+                if humanoid.WalkSpeed ~= 25 then
+                    humanoid.WalkSpeed = 25
+                end
+            end
+        end)
+    end)
+    if not ok then warn("[Arsenic] Auto Sprint: " .. tostring(err)) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Infinite Jump Stamina: original y0ungDare NoJumpCooldown code.
+-- Needs the getconnections API from the executor.
+-- ---------------------------------------------------------------------------
+do
+    local ok, err = pcall(function()
+        local enabled = false
+        local generation = 0
+        local old
+        local characterConnection
+
+        local function restore()
+            if not old then return true end
+            local okRestore, errRestore = pcall(function() old:Enable() end)
+            if okRestore then
+                old = nil
+            else
+                warn("[NoJumpCooldown] Could not restore connection: " .. tostring(errRestore))
+            end
+            return okRestore
+        end
+
+        local function stop()
+            enabled = false
+            generation += 1
+            if characterConnection then
+                characterConnection:Disconnect()
+                characterConnection = nil
+            end
+            restore()
+        end
+
+        local function bindCharacter(character)
+            generation += 1
+            local token = generation
+            if not restore() then
+                stop()
+                return
+            end
+            task.spawn(function()
+                local function valid()
+                    return ydAlive and enabled and token == generation
+                        and LocalPlayer.Character == character
+                end
+                while valid() do
+                    local humanoid = character:FindFirstChildOfClass("Humanoid")
+                    if humanoid and humanoid.Health > 0 then
+                        -- Same first Jump-property connection used by the original.
+                        local okConn, connection = pcall(function()
+                            return getconnections(humanoid:GetPropertyChangedSignal("Jump"))[1]
+                        end)
+                        if not valid() then return end
+                        if not okConn then
+                            warn("[NoJumpCooldown] Connection lookup failed: " .. tostring(connection))
+                            stop()
+                            return
+                        end
+                        if connection then
+                            local success, errDisable = pcall(function()
+                                if connection.Enabled ~= false then
+                                    connection:Disable()
+                                    old = connection
+                                end
+                            end)
+                            if not success then
+                                warn("[NoJumpCooldown] " .. tostring(errDisable))
+                                stop()
+                            end
+                            return
+                        end
+                    end
+                    task.wait()
+                end
+            end)
+        end
+
+        onToggle.infinite_jump = function(state)
+            if not ydAlive then return end
+            if not state then
+                stop()
+                return
+            end
+            if type(getconnections) ~= "function" then
+                warn("[NoJumpCooldown] Required getconnections API is unavailable.")
+                S.toggles.infinite_jump = false
+                if S.syncUI then pcall(S.syncUI) end
+                return
+            end
+            if enabled then return end
+            enabled = true
+            characterConnection = LocalPlayer.CharacterAdded:Connect(bindCharacter)
+            if LocalPlayer.Character then bindCharacter(LocalPlayer.Character) end
+        end
+    end)
+    if not ok then warn("[Arsenic] Infinite Jump Stamina: " .. tostring(err)) end
 end
 
 -- ---------------------------------------------------------------------------
