@@ -1,20 +1,4 @@
--- ============================================================================
--- ARSENIC MENU
--- A brand new, standalone Roblox menu with the Arsenic look.
--- It contains only the features listed on the Arsenic tabs, taken from the
--- Aimbot Settings, Weapons and Visuals pages:
---   aim:      Aimbot, Silent, Bone, Auto fire,
---             Wallbang, Wallbang V2, Riot Shield Wallbang, Vehicle Wallbang,
---             Spin Bot, Team Check, Wall Check, Ignore ... switches
---   visuals:  Username/Nickname/Weapon/Skeleton/Priority/C4/Tracer/Forcefield ESP,
---             FOV Circle, Crosshair Size, Hitmarker, Mute Announcements
---   misc:     Get All Guns, Gun Sound, Laser Attachment, Bullet Color,
---             Rapid Fire, Fire Rate, Auto Reload
---   exploits: notes only
---   config:   Save / Load, notes
--- No old y0ungDare UI and no old menu sounds. The aimbot, silent aimbot and
--- ESP features use the original y0ungDare feature code from the old script.
--- ============================================================================
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
