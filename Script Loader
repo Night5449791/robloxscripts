@@ -27603,6 +27603,14 @@ end
         -- orbit or follow. Separate from .protect so other commands do not stop it.
         local botRevenge = false
         local revengeKillfeedConnection = nil
+        -- Optional .protect <username> target. When nil, the selected controller
+        -- is protected. When set, Shoot Back and Killfeed RageKill watch that player.
+        local revengeTarget = nil
+        local function revengeGetTarget()
+            if revengeTarget and revengeTarget.Parent == Players then return revengeTarget end
+            if selectedController and selectedController.Parent == Players then return selectedController end
+            return nil
+        end
 
         local function protectRKFindPlayer(name)
             if type(name) ~= "string" or name == "" then return nil end
@@ -27669,7 +27677,8 @@ end
         end
 
         local function protectRageKill(target)
-            if protectRageBusy or not target or target == player or target == selectedController or isBotListener(target) then return end
+            if protectRageBusy or not target or target == player or target == selectedController
+                or target == revengeGetTarget() or isBotListener(target) then return end
             protectRageBusy = true
             task.spawn(function()
                 pcall(function()
@@ -27760,7 +27769,249 @@ end
             end)
         end
 
+        -- Revenge fallback. When the selected controller loses health, find who
+        -- did it and shoot that player with the bot's own ShootEvent path (the
+        -- same path used by .kill). It works even when the original attacker-tag
+        -- detection finds nothing.
+        -- Forward declarations: the Shoot Back module below fills these in.
+        local setShootBack, shootBackGetAttacker
+        local revengeStrikeGeneration = 0
+        local revengeMonitorGeneration = 0
+        local revengeActiveStrikes = 0
+        local revengeSavedFollowing, revengeSavedLeader = false, nil
+        local revengeGunNames = {
+            ["AK-47"] = true, M4A1 = true, M9 = true, MP5 = true,
+            ["Remington 870"] = true, Revolver = true, FAL = true, M700 = true,
+        }
+        local function stopRevengeStrike()
+            revengeStrikeGeneration += 1
+        end
+        local function revengeHostile(other, controller)
+            if not other or other == player or other == controller or other.Parent ~= Players then return false end
+            if isBotListener(other) or other == protectedPlayer or other == botLeader then return false end
+            local character = other.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not humanoid or humanoid.Health <= 0 then return false end
+            if character:FindFirstChildOfClass("ForceField") then return false end
+            -- Do not retaliate against the controller's own team.
+            if controller and controller.Team and other.Team and controller.Team == other.Team
+                and other.Team.Name ~= "Neutral" and character:GetAttribute("Hostile") ~= true then
+                return false
+            end
+            return true
+        end
+        local function revengeResolvePlayer(value)
+            if typeof(value) == "Instance" then
+                if value:IsA("Player") then return value end
+                if value:IsA("Model") then return Players:GetPlayerFromCharacter(value) end
+            elseif type(value) == "number" then
+                return Players:GetPlayerByUserId(value)
+            elseif type(value) == "string" and value ~= "" then
+                local direct = Players:FindFirstChild(value)
+                if direct and direct:IsA("Player") then return direct end
+                local id = tonumber(value)
+                if id then return Players:GetPlayerByUserId(id) end
+            end
+            return nil
+        end
+        local function revengeReadAttackerTag(container, controller)
+            if not container then return nil end
+            local names = {
+                "Creator", "Attacker", "AttackerUserId", "Shooter", "ShooterUserId",
+                "LastAttacker", "LastAttackerUserId", "LastDamager", "LastDamagerUserId",
+                "Damager", "DamagerUserId", "LastHitBy", "HitBy", "Killer", "KillerUserId",
+            }
+            for _, name in ipairs(names) do
+                local candidate = revengeResolvePlayer(container:GetAttribute(name))
+                if revengeHostile(candidate, controller) then return candidate end
+            end
+            local ok, attributes = pcall(function() return container:GetAttributes() end)
+            if ok then
+                for name, value in pairs(attributes) do
+                    local lowered = string.lower(tostring(name))
+                    if lowered:find("attack", 1, true) or lowered:find("damage", 1, true)
+                        or lowered:find("creator", 1, true) or lowered:find("shooter", 1, true)
+                        or lowered:find("killer", 1, true) or lowered:find("hitby", 1, true) then
+                        local candidate = revengeResolvePlayer(value)
+                        if revengeHostile(candidate, controller) then return candidate end
+                    end
+                end
+            end
+            for _, child in ipairs(container:GetChildren()) do
+                local lowered = string.lower(child.Name)
+                if lowered:find("attack", 1, true) or lowered:find("damage", 1, true)
+                    or lowered:find("creator", 1, true) or lowered:find("shooter", 1, true)
+                    or lowered:find("killer", 1, true) or lowered:find("hitby", 1, true) then
+                    if child:IsA("ObjectValue") or child:IsA("StringValue")
+                        or child:IsA("IntValue") or child:IsA("NumberValue") then
+                        local candidate = revengeResolvePlayer(child.Value)
+                        if revengeHostile(candidate, controller) then return candidate end
+                    end
+                end
+            end
+            return nil
+        end
+        local function revengeFindAttacker(controller, controllerCharacter, controllerHumanoid)
+            -- 1) Original Shoot Back attribution: damage tags, damage remotes and
+            --    shot geometry. It only accepts hostile, non-bot, non-team players.
+            if type(shootBackGetAttacker) == "function" and controllerCharacter and controllerHumanoid then
+                local ok, candidate = pcall(shootBackGetAttacker, controllerCharacter, controllerHumanoid, controller)
+                if ok and revengeHostile(candidate, controller) then
+                    return candidate, "shoot back attribution"
+                end
+            end
+            -- 2) Attacker tag on the controller's Humanoid or character.
+            local tagged = revengeReadAttackerTag(controllerHumanoid, controller)
+                or revengeReadAttackerTag(controllerCharacter, controller)
+            if tagged then return tagged, "attacker tag" end
+            -- 3) Nearest enemy holding a gun and facing the controller. No blind
+            --    "nearest player" fallback, so bystanders and bots are not shot.
+            local root = controllerCharacter and controllerCharacter:FindFirstChild("HumanoidRootPart")
+            if not root then return nil end
+            local best, bestDistance = nil, math.huge
+            for _, other in ipairs(Players:GetPlayers()) do
+                if revengeHostile(other, controller) then
+                    local otherCharacter = other.Character
+                    local otherRoot = otherCharacter and otherCharacter:FindFirstChild("HumanoidRootPart")
+                    local held = otherCharacter and otherCharacter:FindFirstChildOfClass("Tool")
+                    if otherRoot and held and revengeGunNames[held.Name] then
+                        local delta = root.Position - otherRoot.Position
+                        local distance = delta.Magnitude
+                        if distance <= 250 and distance > 0.1 and distance < bestDistance then
+                            local facing = otherRoot.CFrame.LookVector:Dot(delta.Unit)
+                            if facing >= 0.2 then
+                                best, bestDistance = other, distance
+                            end
+                        end
+                    end
+                end
+            end
+            if best then return best, "armed player facing the controller" end
+            return nil
+        end
+        local function revengeEquipGun(character, humanoid)
+            local held = character:FindFirstChildOfClass("Tool")
+            if held and revengeGunNames[held.Name] then return held end
+            local function findGun(container)
+                if not container then return nil end
+                for _, child in ipairs(container:GetChildren()) do
+                    if child:IsA("Tool") and revengeGunNames[child.Name] then return child end
+                end
+            end
+            local tool = findGun(character) or findGun(player:FindFirstChildOfClass("Backpack"))
+            if tool then
+                pcall(function() humanoid:EquipTool(tool) end)
+                task.wait(0.05)
+                held = character:FindFirstChildOfClass("Tool")
+                if held and revengeGunNames[held.Name] then return held end
+            end
+            return nil
+        end
+        local function revengeStrike(target)
+            if not target or target.Parent ~= Players then return end
+            revengeStrikeGeneration += 1
+            local generation = revengeStrikeGeneration
+            task.spawn(function()
+                -- Pause formation follow while the strike runs, then restore it.
+                if revengeActiveStrikes == 0 then
+                    revengeSavedFollowing, revengeSavedLeader = botFollowing, botLeader
+                end
+                revengeActiveStrikes += 1
+                botFollowing = false
+                local started = os.clock()
+                local printed = false
+                while botRevenge and generation == revengeStrikeGeneration
+                    and os.clock() - started < 12 do
+                    if not botMode or target.Parent ~= Players then break end
+                    local targetCharacter = target.Character
+                    local targetHumanoid = targetCharacter and targetCharacter:FindFirstChildOfClass("Humanoid")
+                    if not targetHumanoid or targetHumanoid.Health <= 0 then break end
+                    local character = player.Character
+                    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                    if character and humanoid and humanoid.Health > 0 then
+                        local myRoot = character:FindFirstChild("HumanoidRootPart")
+                        local targetRoot = targetCharacter:FindFirstChild("HumanoidRootPart")
+                        if myRoot and targetRoot then
+                            local delta = targetRoot.Position - myRoot.Position
+                            if delta.Magnitude > 8 then
+                                -- Teleport next to the attacker, like RageKill.
+                                local direction = delta.Magnitude > 0.1 and delta.Unit or Vector3.new(0, 0, 1)
+                                local destination = targetRoot.Position - direction * 5 + Vector3.new(0, 2, 0)
+                                pcall(function()
+                                    myRoot.CFrame = CFrame.lookAt(destination, targetRoot.Position)
+                                    myRoot.AssemblyLinearVelocity = Vector3.zero
+                                    myRoot.AssemblyAngularVelocity = Vector3.zero
+                                end)
+                            else
+                                pcall(function()
+                                    myRoot.CFrame = CFrame.lookAt(myRoot.Position,
+                                        Vector3.new(targetRoot.Position.X, myRoot.Position.Y, targetRoot.Position.Z))
+                                end)
+                            end
+                        end
+                        revengeEquipGun(character, humanoid)
+                        if not printed then
+                            printed = true
+                            print("[y0ungDare Bot] Revenge: shooting " .. target.Name)
+                        end
+                        pcall(shootBotTarget, target)
+                        if myRoot and targetRoot
+                            and (myRoot.Position - targetRoot.Position).Magnitude <= 10 then
+                            pcall(originalMeleeAuraAttack, target)
+                        end
+                    end
+                    task.wait(0.06)
+                end
+                revengeActiveStrikes -= 1
+                if revengeActiveStrikes <= 0 then
+                    revengeActiveStrikes = 0
+                    botFollowing = revengeSavedFollowing
+                    if revengeSavedFollowing then botLeader = revengeSavedLeader end
+                end
+            end)
+        end
+        local function startRevengeDamageMonitor()
+            revengeMonitorGeneration += 1
+            local monitorToken = revengeMonitorGeneration
+            task.spawn(function()
+                local watchedController, watchedCharacter, watchedHumanoid, previousHealth = nil, nil, nil, nil
+                while botRevenge and ydAlive and monitorToken == revengeMonitorGeneration do
+                    local controller = revengeGetTarget()
+                    if controller ~= watchedController or (controller and controller.Character ~= watchedCharacter) then
+                        watchedController = controller
+                        watchedCharacter = controller and controller.Character or nil
+                        watchedHumanoid = watchedCharacter and watchedCharacter:FindFirstChildOfClass("Humanoid") or nil
+                        previousHealth = watchedHumanoid and watchedHumanoid.Health or nil
+                    else
+                        local currentHumanoid = watchedCharacter and watchedCharacter:FindFirstChildOfClass("Humanoid") or nil
+                        if currentHumanoid ~= watchedHumanoid then
+                            watchedHumanoid = currentHumanoid
+                            previousHealth = currentHumanoid and currentHumanoid.Health or nil
+                        elseif watchedHumanoid then
+                            local currentHealth = watchedHumanoid.Health
+                            if previousHealth and currentHealth < previousHealth - 0.001 then
+                                previousHealth = currentHealth
+                                local attacker, reason = revengeFindAttacker(controller, watchedCharacter, watchedHumanoid)
+                                if attacker then
+                                    print("[y0ungDare Bot] Revenge: controller damaged by " .. attacker.Name
+                                        .. " (" .. tostring(reason) .. ")")
+                                    revengeStrike(attacker)
+                                else
+                                    print("[y0ungDare Bot] Revenge: controller damaged, no attacker found")
+                                end
+                            elseif currentHealth > previousHealth then
+                                previousHealth = currentHealth
+                            end
+                        end
+                    end
+                    task.wait(0.05)
+                end
+            end)
+        end
+
         local function stopRevengeMonitoring()
+            revengeMonitorGeneration += 1
+            stopRevengeStrike()
             if revengeKillfeedConnection then
                 revengeKillfeedConnection:Disconnect()
                 revengeKillfeedConnection = nil
@@ -27769,11 +28020,12 @@ end
 
         local function startRevengeMonitoring()
             stopRevengeMonitoring()
+            startRevengeDamageMonitor()
             local killfeed = ReplicatedStorage:FindFirstChild("Killfeed")
             if not killfeed then return end
             revengeKillfeedConnection = killfeed.ChildAdded:Connect(function(child)
                 if not botRevenge or not botMode then return end
-                local controller = selectedController
+                local controller = revengeGetTarget()
                 if not controller or controller.Parent ~= Players then return end
                 local killerName, victimName = parseProtectKillfeed(child.Name)
                 if not killerName or not victimName then return end
@@ -27790,6 +28042,2140 @@ end
                 end
             end)
         end
+
+setShootBack, shootBackGetAttacker = (function()
+    -- ---------------------------------------------------------------------
+    -- y0ungDare adapters for the original Shoot Back module (bratV57).
+    -- The module below is the original code, unchanged. In bratV57 it read
+    -- these names from that script's scope; here they are bound to the
+    -- y0ungDare bot controller, friends list and weapon system.
+    -- ---------------------------------------------------------------------
+    local LocalPlayer = player
+    local local_players = Players
+    local replicated_storage = ReplicatedStorage
+    -- bratV57 exposed its hooked original gun function as "old"; this script
+    -- does not hook it, so the direct GunRemotes.ShootEvent path is used.
+    local old = nil
+    -- Shared aim targets from bratV57 (other features set them there).
+    local forcedFireTarget, rageKillAimTarget, shootBackAimTarget
+    local activeWeaponOperation = nil
+    -- bratV57 exposed its firearm helper table as RageKillWeaponAPI. The
+    -- module stores its fireUntilTargetDies helper here; this script only
+    -- needs the table to exist.
+    local RageKillWeaponAPI = {}
+
+    local function get_effective_hit_part(character)
+        if character and character:FindFirstChild("Head") then return "Head" end
+        if character and character:FindFirstChild("UpperTorso") then return "UpperTorso" end
+        if character and character:FindFirstChild("Torso") then return "Torso" end
+        return "HumanoidRootPart"
+    end
+
+    -- Target rule for revenge: any player who is not the bot itself, the
+    -- controller, a bot listener, the protected player, the leader, a dead
+    -- player or a player with a ForceField.
+    local function passes_aimbot_filter(targetPlayer)
+        if not targetPlayer or targetPlayer == player or targetPlayer.Parent ~= Players then
+            return false
+        end
+    local protectedTarget = revengeGetTarget()
+        if isBotListener(targetPlayer) or targetPlayer == selectedController
+            or targetPlayer == protectedTarget
+            or targetPlayer == protectedPlayer or targetPlayer == botLeader then
+            return false
+        end
+        local character = targetPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return false end
+        if character:FindFirstChildOfClass("ForceField") then return false end
+        -- Never target the protected player's own team (this includes the bots).
+        if protectedTarget and protectedTarget.Team and targetPlayer.Team
+            and protectedTarget.Team == targetPlayer.Team
+            and targetPlayer.Team.Name ~= "Neutral"
+            and character:GetAttribute("Hostile") ~= true then
+            return false
+        end
+        return true
+    end
+
+    local joker = {}
+    function joker.getActiveFormationController()
+        local protectedTarget = revengeGetTarget()
+        if protectedTarget and protectedTarget.Parent == Players
+            and protectedTarget ~= LocalPlayer then
+            return protectedTarget
+        end
+        return nil
+    end
+    function joker.waitForRespawnReady(character)
+        if not character or character ~= LocalPlayer.Character then return false end
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        return humanoid ~= nil and humanoid.Health > 0
+    end
+
+    -- Shoot Back is deliberately event-driven. World listeners are installed
+    -- only while the toggle is ON and are disconnected when it is turned OFF.
+    local shootBackEnabled = false
+    local shootBackEpoch = 0
+    local healthConnection = nil
+    local healthPropertyConnection = nil
+    local characterConnection = nil
+    local worldConnections = {}
+    local worldMonitoringActive = false
+    local watchedCharacters = setmetatable({}, {__mode = "k"})
+    local watchedTools = setmetatable({}, {__mode = "k"})
+    local watchedSounds = setmetatable({}, {__mode = "k"})
+    local watchedAnimators = setmetatable({}, {__mode = "k"})
+    local watchedValueObjects = setmetatable({}, {__mode = "k"})
+    local watchedRemotes = setmetatable({}, {__mode = "k"})
+    local toolMuzzles = setmetatable({}, {__mode = "k"})
+    local recentShotSignals = setmetatable({}, {__mode = "k"})
+    local recentShotHistory = setmetatable({}, {__mode = "k"})
+    local recentMeleeAnimations = setmetatable({}, {__mode = "k"})
+    local recentRemoteAttackers = setmetatable({}, {__mode = "k"})
+    local recentRemoteAttackersByVictim = setmetatable({}, {__mode = "k"})
+    local controllerPotentialCooldown = setmetatable({}, {__mode = "k"})
+    local ammoShadow = setmetatable({}, {__mode = "k"})
+    local ammoObserved = setmetatable({}, {__mode = "k"})
+    local activeBurst = false
+    local activeAttacker = nil
+    local activeBurstPriority = math.huge
+    local activeBurstVictim = nil
+    local pendingSelfAttacker = nil
+    local lastDamageAt = 0
+    local resolverRunning = false
+    local controllerResolverRunning = false
+    local controllerDamageRevision = 0
+    local damageRevision = 0
+    local controllerMonitorGeneration = 0
+    local lastWarning = {}
+
+    -- Retry briefly for creator tags/shot evidence that replicate just after health loss.
+    local DAMAGE_RETRY_COUNT = 28
+    local DAMAGE_RETRY_INTERVAL = 0.010
+    -- Damage attribution keeps a short evidence history; proactive scans use a
+    -- shorter age window and only accept geometrically verified or fresh firing cues.
+    local SHOT_SIGNAL_MAX_AGE = 2.75
+    local REMOTE_ATTACKER_MAX_AGE = 2.75
+    local MELEE_SIGNAL_MAX_AGE = 2.1
+    local MELEE_MAX_RANGE = 18
+    -- Permit the retaliation worker to continue through a full magazine/reload cycle.
+    local BURST_MAX_DURATION = 45
+    local LASER_FIRE_INTERVAL = 0.035
+    local SHOT_RAY_RADIUS = 3.0
+    local ACTIVE_FIRE_WINDOW = 0.35
+    local ACTIVE_FIRE_RADIUS = 15
+    local POTENTIAL_SHOT_WINDOW = 0.90
+
+    -- Reuse the Aim segment's exact Target Teams rules. This also preserves its
+    -- hostile/trespassing inmate subcategories and ForceField/whitelist checks.
+    local function passesShootBackTargetFilter(targetPlayer)
+        if not targetPlayer or targetPlayer == LocalPlayer or targetPlayer.Parent ~= local_players then
+            return false
+        end
+        if type(passes_aimbot_filter) ~= "function" then return false end
+        local ok, allowed = pcall(passes_aimbot_filter, targetPlayer)
+        return ok and allowed == true
+    end
+
+    local weaponAliases = {
+        ["Remington 870"] = {remington870 = true, rem870 = true, r870 = true, remington870shotgun = true, shotgun = true},
+        ["AK-47"] = {ak47 = true, ak47rifle = true},
+        M4A1 = {m4a1 = true},
+        MP5 = {mp5 = true},
+        FAL = {fal = true, fnfal = true},
+        M9 = {m9 = true, m9pistol = true, pistolm9 = true, berettam9 = true},
+        Revolver = {revolver = true},
+        -- Attacker-side recognition; M700 is also used when it is the only gun.
+        M700 = {m700 = true, sniper = true, sniperrifle = true, m700sniper = true},
+    }
+
+    -- Fixed loadout order. Every known gun is used when it is the only one owned.
+    local weaponPriority = {"AK-47", "MP5", "M9", "M4A1", "FAL", "M700", "Remington 870", "Revolver"}
+    -- Melee tools are watched only as attacker evidence; they are never selected
+    -- as retaliation firearms.
+    local meleeAliases = {
+        ["Crude Knife"] = {crudeknife = true, crude = true, knife = true, shank = true},
+        Hammer = {hammer = true, sledgehammer = true},
+        Fists = {fists = true, fist = true, punch = true, unarmed = true},
+    }
+
+    local attackerAttributeNames = {
+        "Creator", "creator", "CreatorUserId", "creatorUserId",
+        "Attacker", "attacker", "AttackerUserId", "attackerUserId",
+        "Shooter", "shooter", "ShooterUserId", "shooterUserId",
+        "LastAttacker", "lastAttacker", "LastAttackerUserId", "lastAttackerUserId",
+        "LastDamager", "lastDamager", "LastDamagerUserId", "lastDamagerUserId",
+        "DamageDealer", "damageDealer", "DamageOwner", "damageOwner",
+        "DamagedBy", "damagedBy", "LastHitBy", "lastHitBy",
+        "Damager", "damager", "Inflictor", "inflictor", "Instigator", "instigator",
+        "WeaponOwner", "weaponOwner", "AttackingUserId", "attackingUserId",
+        "HitBy", "hitBy", "HitByUserId", "hitByUserId",
+        "LastDamageBy", "lastDamageBy", "DamageSource", "damageSource",
+        "DamageInstigator", "damageInstigator", "AttackingPlayer", "attackingPlayer",
+        "Killer", "killer", "SourcePlayer", "sourcePlayer",
+    }
+
+    local function warnOnce(key, message)
+        if lastWarning[key] then return end
+        lastWarning[key] = true
+        warn("[Joker GG Scripter] Shoot Back: " .. tostring(message))
+    end
+
+    local function normalizeName(value)
+        return string.lower(tostring(value or "")):gsub("[^%w]", "")
+    end
+
+    local function findPlayer(value)
+        if typeof(value) == "Instance" then
+            if value:IsA("Player") then return value end
+            if value:IsA("Model") then
+                return local_players:GetPlayerFromCharacter(value)
+            end
+            if value:IsA("BasePart") then
+                local model = value:FindFirstAncestorOfClass("Model")
+                return model and local_players:GetPlayerFromCharacter(model) or nil
+            end
+            if value:IsA("ObjectValue") or value:IsA("StringValue")
+                or value:IsA("IntValue") or value:IsA("NumberValue") then
+                return findPlayer(value.Value)
+            end
+        elseif type(value) == "number" then
+            for _, player in ipairs(local_players:GetPlayers()) do
+                if player.UserId == value then return player end
+            end
+        elseif type(value) == "string" then
+            local direct = local_players:FindFirstChild(value)
+            if direct and direct:IsA("Player") then return direct end
+            local id = tonumber(value)
+            if id then return findPlayer(id) end
+            local lowered = string.lower(value)
+            for _, player in ipairs(local_players:GetPlayers()) do
+                if string.lower(player.Name) == lowered
+                    or string.lower(player.DisplayName) == lowered then
+                    return player
+                end
+            end
+        end
+        return nil
+    end
+
+    local function isAttackerKey(key)
+        local name = normalizeName(key)
+        return name:find("creator", 1, true) ~= nil
+            or name:find("attacker", 1, true) ~= nil
+            or name:find("shooter", 1, true) ~= nil
+            or name:find("damagedealer", 1, true) ~= nil
+            or name:find("damageowner", 1, true) ~= nil
+            or name:find("lastdamager", 1, true) ~= nil
+            or name:find("lastattacker", 1, true) ~= nil
+            or name:find("damagedby", 1, true) ~= nil
+            or name:find("lasthitby", 1, true) ~= nil
+            or name:find("damager", 1, true) ~= nil
+            or name:find("inflictor", 1, true) ~= nil
+            or name:find("instigator", 1, true) ~= nil
+            or name:find("weaponowner", 1, true) ~= nil
+            or name:find("killer", 1, true) ~= nil
+            or name:find("sourceplayer", 1, true) ~= nil
+            or name:find("damagesource", 1, true) ~= nil
+            or name:find("damageinstigator", 1, true) ~= nil
+            or name:find("attackingplayer", 1, true) ~= nil
+            or name:find("lastdamageby", 1, true) ~= nil
+            or name:find("hitby", 1, true) ~= nil
+    end
+
+    local function isVictimKey(key)
+        local name = normalizeName(key)
+        return name == "victim" or name == "target"
+            or name == "damagedplayer" or name == "hitplayer"
+            or name == "victimplayer" or name == "targetplayer"
+            or name == "victimuserid" or name == "targetuserid"
+            or name == "damageduserid" or name == "victimname"
+            or name == "victimid" or name == "targetid"
+            or name == "victimcharacter" or name == "targetcharacter"
+            or name == "damagedcharacter" or name == "hitvictim"
+            or name == "hitplayername" or name == "damagedplayername"
+    end
+
+    local function readDamagePayload(value, seen, depth, victimPlayer)
+        if type(value) ~= "table" or depth > 3 or seen[value] then
+            return nil, false
+        end
+        victimPlayer = victimPlayer or LocalPlayer
+        seen[value] = true
+        local attacker, victimMatch = nil, false
+        for key, child in pairs(value) do
+            if type(key) == "string" then
+                if isAttackerKey(key) then attacker = attacker or findPlayer(child) end
+                if isVictimKey(key) then
+                    local victim = findPlayer(child)
+                    if victim == victimPlayer or child == victimPlayer.Character then
+                        victimMatch = true
+                    end
+                end
+            end
+            if type(child) == "table" then
+                local nestedAttacker, nestedVictim = readDamagePayload(child, seen, depth + 1, victimPlayer)
+                attacker = attacker or nestedAttacker
+                victimMatch = victimMatch or nestedVictim
+            end
+        end
+        return attacker, victimMatch
+    end
+
+    local function rememberConnection(signal, callback)
+        local ok, connection = pcall(function() return signal:Connect(callback) end)
+        if ok and connection then
+            table.insert(worldConnections, connection)
+            return connection
+        end
+        return nil
+    end
+
+    local function disconnectWorldMonitoring()
+        worldMonitoringActive = false
+        for _, connection in ipairs(worldConnections) do
+            if connection and connection.Connected then
+                pcall(function() connection:Disconnect() end)
+            end
+        end
+        table.clear(worldConnections)
+        table.clear(watchedCharacters)
+        table.clear(watchedTools)
+        table.clear(watchedSounds)
+        table.clear(watchedAnimators)
+        table.clear(watchedValueObjects)
+        table.clear(watchedRemotes)
+        table.clear(toolMuzzles)
+        table.clear(recentShotSignals)
+        table.clear(recentShotHistory)
+        table.clear(recentMeleeAnimations)
+        table.clear(recentRemoteAttackers)
+        table.clear(recentRemoteAttackersByVictim)
+        table.clear(controllerPotentialCooldown)
+        table.clear(ammoShadow)
+        table.clear(ammoObserved)
+    end
+
+    local function isRemingtonTool(tool)
+        if not tool or not tool:IsA("Tool") then return false end
+        local name = normalizeName(tool.Name)
+        return name:find("remington", 1, true) ~= nil
+            or name:find("rem870", 1, true) ~= nil
+            or name:find("r870", 1, true) ~= nil
+            or name:find("870", 1, true) ~= nil
+    end
+
+    local function isTrackedWeapon(tool)
+        if not tool or not tool:IsA("Tool") then return false end
+        if isRemingtonTool(tool) then return true end
+        local normalized = normalizeName(tool.Name)
+        for _, accepted in pairs(weaponAliases) do
+            if accepted[normalized] then return true end
+        end
+        return false
+    end
+
+    local function isMeleeTool(tool)
+        if not tool or not tool:IsA("Tool") then return false end
+        local normalized = normalizeName(tool.Name)
+        for _, accepted in pairs(meleeAliases) do
+            if accepted[normalized] then return true end
+        end
+        local hasKnifeWord = normalized:find("knife", 1, true)
+            or normalized:find("shank", 1, true)
+            or normalized:find("shiv", 1, true)
+            or normalized:find("dagger", 1, true)
+        local crudeKnife = normalized:find("crude", 1, true) and hasKnifeWord
+        local hammerLike = normalized:find("hammer", 1, true)
+            or normalized:find("sledge", 1, true)
+            or normalized:find("mallet", 1, true)
+            or normalized:find("maul", 1, true)
+        return crudeKnife ~= nil or hammerLike ~= nil or hasKnifeWord ~= nil
+    end
+
+    local function isPotentialAttackerFirearm(tool)
+        if not tool or not tool:IsA("Tool") then return false end
+        if isTrackedWeapon(tool) or isRemingtonTool(tool) then return true end
+        local normalizedName = normalizeName(tool.Name)
+        for _, marker in ipairs({"sniper", "rifle", "shotgun", "pistol", "revolver", "barrett", "ebr", "firearm", "remington", "rem870"}) do
+            if normalizedName:find(marker, 1, true) then return true end
+        end
+
+        -- Weapon variants (especially the M700/snipers and future game updates)
+        -- do not always use one of the six retaliation weapon names. Recognize
+        -- firearm Tools by the attributes their weapon controller exposes.
+        for _, attributeName in ipairs({
+            "Behavior", "FireRate", "Range", "CurrentAmmo", "AmmoInClip",
+            "ClipAmmo", "MaxAmmo", "ProjectileCount", "PelletCount",
+        }) do
+            if tool:GetAttribute(attributeName) ~= nil then return true end
+        end
+        local behavior = normalizeName(tool:GetAttribute("Behavior"))
+        if behavior:find("gun", 1, true) or behavior:find("sniper", 1, true)
+            or behavior:find("shotgun", 1, true) or behavior:find("pistol", 1, true)
+            or behavior:find("rifle", 1, true) then
+            return true
+        end
+        return false
+    end
+
+    local function isTrackedAttackerTool(tool)
+        return isTrackedWeapon(tool) or isMeleeTool(tool) or isPotentialAttackerFirearm(tool)
+    end
+
+    local function getMuzzleObject(tool)
+        if not tool then return nil end
+        local cached = toolMuzzles[tool]
+        if cached and cached.Parent then return cached end
+        local muzzle = tool:FindFirstChild("Muzzle", true)
+            or tool:FindFirstChild("MuzzleAttachment", true)
+            or tool:FindFirstChild("BarrelTip", true)
+        if muzzle and (muzzle:IsA("Attachment") or muzzle:IsA("BasePart")) then
+            toolMuzzles[tool] = muzzle
+            return muzzle
+        end
+        local handle = tool:FindFirstChild("Handle")
+        if handle and handle:IsA("BasePart") then
+            toolMuzzles[tool] = handle
+            return handle
+        end
+        return nil
+    end
+
+    local function getMuzzleFrame(tool, character)
+        -- For melee tools, use the character's facing direction instead of the
+        -- Handle orientation (many handles are rotated independently).
+        if isMeleeTool(tool) then
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if root and root:IsA("BasePart") then return root.CFrame, root.Position, "melee" end
+        end
+        if isRemingtonTool(tool) then
+            -- Prefer a real barrel/muzzle. If this shotgun only exposes a rotated Handle,
+            -- use the character root so shot attribution follows the shooter's facing.
+            local muzzle = tool:FindFirstChild("Muzzle", true)
+                or tool:FindFirstChild("MuzzleAttachment", true)
+                or tool:FindFirstChild("BarrelTip", true)
+            if muzzle and muzzle:IsA("Attachment") then return muzzle.WorldCFrame, muzzle.WorldPosition, "muzzle" end
+            if muzzle and muzzle:IsA("BasePart") then return muzzle.CFrame, muzzle.Position, "muzzle" end
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if root and root:IsA("BasePart") then return root.CFrame, root.Position, "root" end
+        end
+        local muzzle = getMuzzleObject(tool)
+        if muzzle and muzzle.Parent then
+            if muzzle and muzzle:IsA("Attachment") then return muzzle.WorldCFrame, muzzle.WorldPosition, "muzzle" end
+            if muzzle and muzzle:IsA("BasePart") then
+                if muzzle.Name == "Handle" then
+                    local root = character and character:FindFirstChild("HumanoidRootPart")
+                    if root and root:IsA("BasePart") then return root.CFrame, root.Position, "root" end
+                end
+                return muzzle.CFrame, muzzle.Position, "muzzle"
+            end
+        end
+        local head = character and character:FindFirstChild("Head")
+        if head and head:IsA("BasePart") then return head.CFrame, head.Position, "head" end
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if root and root:IsA("BasePart") then return root.CFrame, root.Position, "root" end
+        return nil, nil, nil
+    end
+
+    local function recordShotSignal(player, tool, source)
+        if not shootBackEnabled or not player or player == LocalPlayer or not isTrackedAttackerTool(tool) then return end
+        local character = player.Character
+        if not character or tool.Parent ~= character then return end
+        local frame, position, frameKind = getMuzzleFrame(tool, character)
+        if not position then return end
+        local evidence = {
+            at = os.clock(),
+            tool = tool,
+            character = character,
+            frame = frame,
+            position = position,
+            frameKind = frameKind,
+            kind = isMeleeTool(tool) and "melee" or "gun",
+            source = source,
+        }
+        recentShotSignals[player] = evidence
+        local history = recentShotHistory[player]
+        if not history then
+            history = {}
+            recentShotHistory[player] = history
+        end
+        history[#history + 1] = evidence
+        while #history > 4 do table.remove(history, 1) end
+    end
+
+    local function watchSound(player, sound, tool)
+        if not sound or not sound:IsA("Sound") or watchedSounds[sound] then return end
+        local name = normalizeName(sound.Name)
+        local looksLikeShot = name:find("shoot", 1, true)
+            or name:find("fire", 1, true)
+            or name:find("shot", 1, true)
+            or name:find("bang", 1, true)
+            or (isRemingtonTool(tool) and (name:find("pump", 1, true)
+                or name:find("blast", 1, true) or name:find("buck", 1, true)
+                or name:find("pellet", 1, true)))
+        local looksLikeMelee = isMeleeTool(tool) and (
+            name:find("swing", 1, true) or name:find("slash", 1, true)
+            or name:find("stab", 1, true) or name:find("thrust", 1, true)
+            or name:find("punch", 1, true) or name:find("attack", 1, true)
+            or name:find("impact", 1, true) or name:find("hit", 1, true)
+            or name:find("strike", 1, true) or name:find("smash", 1, true)
+            or name:find("bonk", 1, true) or name:find("whoosh", 1, true)
+            or name:find("swoosh", 1, true) or name:find("clang", 1, true))
+        if (not looksLikeShot and not looksLikeMelee)
+            or name:find("reload", 1, true) or name:find("dry", 1, true) then return end
+        watchedSounds[sound] = true
+        rememberConnection(sound.Played, function()
+            local ownerTool = tool or sound:FindFirstAncestorOfClass("Tool")
+            if isTrackedAttackerTool(ownerTool) then recordShotSignal(player, ownerTool, "replicated shot sound") end
+        end)
+    end
+
+    local function watchTool(player, tool)
+        if not isTrackedAttackerTool(tool) or watchedTools[tool] then return end
+        watchedTools[tool] = true
+
+        local function watchAmmoValue(valueObject)
+            if not valueObject or not valueObject:IsA("ValueBase") or watchedValueObjects[valueObject] then return end
+            local valueName = normalizeName(valueObject.Name)
+            if not (valueName:find("ammo", 1, true) or valueName:find("clip", 1, true)
+                or valueName:find("chamber", 1, true) or valueName:find("shell", 1, true)) then return end
+            if isMeleeTool(tool) then return end
+            watchedValueObjects[valueObject] = true
+            local previous = tonumber(valueObject.Value)
+            rememberConnection(valueObject:GetPropertyChangedSignal("Value"), function()
+                local current = tonumber(valueObject.Value)
+                if previous and current and current < previous then
+                    recordShotSignal(player, tool, "replicated ammo ValueBase decrement: " .. valueObject.Name)
+                end
+                previous = current
+            end)
+        end
+
+        if not isMeleeTool(tool) then
+            getMuzzleObject(tool)
+            local ammoAttributes = {"Local_CurrentAmmo", "CurrentAmmo", "Ammo", "AmmoInClip", "ClipAmmo", "Shells", "Chambered"}
+            for _, attributeName in ipairs(ammoAttributes) do
+                local previousAmmo = tool:GetAttribute(attributeName)
+                rememberConnection(tool:GetAttributeChangedSignal(attributeName), function()
+                    local currentAmmo = tool:GetAttribute(attributeName)
+                    if type(previousAmmo) == "number" and type(currentAmmo) == "number" and currentAmmo < previousAmmo then
+                        recordShotSignal(player, tool, "ammo decrement: " .. attributeName)
+                    end
+                    previousAmmo = currentAmmo
+                end)
+            end
+            for _, attributeName in ipairs({"Local_IsShooting", "IsShooting", "Firing", "IsFiring", "ShotFired"}) do
+                rememberConnection(tool:GetAttributeChangedSignal(attributeName), function()
+                    local value = tool:GetAttribute(attributeName)
+                    if value == true or value == 1 then
+                        recordShotSignal(player, tool, "shooting attribute: " .. attributeName)
+                    end
+                end)
+            end
+        end
+
+        rememberConnection(tool.Activated, function()
+            recordShotSignal(player, tool, isMeleeTool(tool) and "melee Tool.Activated" or "Tool.Activated")
+        end)
+        for _, descendant in ipairs(tool:GetDescendants()) do
+            if descendant:IsA("Sound") then
+                watchSound(player, descendant, tool)
+            elseif descendant:IsA("ValueBase") then
+                watchAmmoValue(descendant)
+            end
+        end
+        rememberConnection(tool.DescendantAdded, function(descendant)
+            if descendant:IsA("Sound") then watchSound(player, descendant, tool) end
+            if descendant:IsA("ValueBase") then watchAmmoValue(descendant) end
+            if not toolMuzzles[tool] and (descendant.Name == "Muzzle" or descendant.Name == "MuzzleAttachment") then
+                getMuzzleObject(tool)
+            end
+        end)
+    end
+
+    local function watchAnimator(player, character, humanoid)
+        local function bindAnimator(animator)
+            if not animator or not animator:IsA("Animator") or watchedAnimators[animator] then return end
+            watchedAnimators[animator] = true
+            rememberConnection(animator.AnimationPlayed, function(track)
+                if not shootBackEnabled or not track or character ~= player.Character then return end
+                local localCharacter = LocalPlayer.Character
+                local localRoot = localCharacter and localCharacter:FindFirstChild("HumanoidRootPart")
+                local attackerRoot = character and character:FindFirstChild("HumanoidRootPart")
+                if not localRoot or not attackerRoot then return end
+                local candidateRoots = {localRoot}
+                local activeController = nil
+                if type(joker.getActiveFormationController) == "function" then
+                    local okController, result = pcall(joker.getActiveFormationController)
+                    if okController then activeController = result end
+                end
+                local controllerRoot = activeController and activeController.Character
+                    and activeController.Character:FindFirstChild("HumanoidRootPart")
+                if controllerRoot and controllerRoot ~= localRoot then
+                    table.insert(candidateRoots, controllerRoot)
+                end
+                local frame = attackerRoot.CFrame
+                local heldTool = character:FindFirstChildOfClass("Tool")
+                local meleeHeld = isMeleeTool(heldTool)
+                local remingtonHeld = isRemingtonTool(heldTool)
+                local priorityValue = 0
+                pcall(function() priorityValue = track.Priority.Value end)
+                if priorityValue < Enum.AnimationPriority.Action.Value and not meleeHeld and not remingtonHeld then return end
+                if isPotentialAttackerFirearm(heldTool) then
+                    -- A generic animation track is not proof that a firearm fired
+                    -- (reload/equip/hold animations share Action priority). Actual
+                    -- firing cues come from Tool.Activated, ammo, firing attributes,
+                    -- and replicated shot sounds watched above.
+                elseif not heldTool or meleeHeld or not isPotentialAttackerFirearm(heldTool) then
+                    -- Knife/hammer clips often run at Movement/Core priority and may not point
+                    -- perfectly at the victim while characters are moving or turning.
+                    local bestDistance, bestFacing = nil, -math.huge
+                    for _, targetRoot in ipairs(candidateRoots) do
+                        local delta = targetRoot.Position - attackerRoot.Position
+                        local distance = delta.Magnitude
+                        if distance > 0.1 and distance <= MELEE_MAX_RANGE then
+                            local facing = frame.LookVector:Dot(delta.Unit)
+                            if facing >= -0.40 and (not bestDistance or distance < bestDistance) then
+                                bestDistance, bestFacing = distance, facing
+                            end
+                        end
+                    end
+                    if bestDistance then
+                        local evidence = {
+                            at = os.clock(),
+                            character = character,
+                            distance = bestDistance,
+                            facing = bestFacing,
+                            frame = frame,
+                            position = attackerRoot.Position,
+                            track = track,
+                            tool = heldTool,
+                        }
+                        recentMeleeAnimations[player] = evidence
+                        if meleeHeld then
+                            recordShotSignal(player, heldTool, "replicated melee attack animation")
+                        end
+                    end
+                end
+            end)
+        end
+
+        if not humanoid then return end
+        bindAnimator(humanoid:FindFirstChildOfClass("Animator"))
+        rememberConnection(humanoid.ChildAdded, function(child)
+            if child:IsA("Animator") then bindAnimator(child) end
+        end)
+    end
+
+    local function watchUnarmedMeleeSound(player, sound, character)
+        if not sound or not sound:IsA("Sound") or watchedSounds[sound] then return end
+        local name = normalizeName(sound.Name)
+        if not (name:find("punch", 1, true) or name:find("fist", 1, true)
+            or name:find("swing", 1, true) or name:find("impact", 1, true)) then return end
+        watchedSounds[sound] = true
+        rememberConnection(sound.Played, function()
+            if not shootBackEnabled or character ~= player.Character then return end
+            local attackerRoot = character and character:FindFirstChild("HumanoidRootPart")
+            local localCharacter = LocalPlayer.Character
+            local localRoot = localCharacter and localCharacter:FindFirstChild("HumanoidRootPart")
+            if not attackerRoot or not localRoot then return end
+            local candidateRoots = {localRoot}
+            local activeController = nil
+            if type(joker.getActiveFormationController) == "function" then
+                local okController, result = pcall(joker.getActiveFormationController)
+                if okController then activeController = result end
+            end
+            local controllerRoot = activeController and activeController.Character
+                and activeController.Character:FindFirstChild("HumanoidRootPart")
+            if controllerRoot and controllerRoot ~= localRoot then
+                table.insert(candidateRoots, controllerRoot)
+            end
+            local frame = attackerRoot.CFrame
+            local bestDistance, bestFacing = nil, nil
+            for _, targetRoot in ipairs(candidateRoots) do
+                local delta = targetRoot.Position - attackerRoot.Position
+                local distance = delta.Magnitude
+                if distance > 0.1 and distance <= MELEE_MAX_RANGE then
+                    local facing = frame.LookVector:Dot(delta.Unit)
+                    if facing >= -0.15 and (not bestDistance or distance < bestDistance) then
+                        bestDistance, bestFacing = distance, facing
+                    end
+                end
+            end
+            if not bestDistance then return end
+            recentMeleeAnimations[player] = {
+                at = os.clock(), character = character, distance = bestDistance,
+                facing = bestFacing, frame = frame, position = attackerRoot.Position,
+                source = "unarmed melee sound",
+            }
+        end)
+    end
+
+    local function watchCharacter(player, character)
+        if not shootBackEnabled or not character or watchedCharacters[character] then return end
+        watchedCharacters[character] = true
+        local characterHumanoid = character:FindFirstChildOfClass("Humanoid")
+        if characterHumanoid then
+            watchAnimator(player, character, characterHumanoid)
+        else
+            rememberConnection(character.ChildAdded, function(child)
+                if child:IsA("Humanoid") then watchAnimator(player, character, child) end
+            end)
+        end
+        for _, descendant in ipairs(character:GetDescendants()) do
+            if descendant:IsA("Tool") then
+                watchTool(player, descendant)
+            elseif descendant:IsA("Sound") then
+                local tool = descendant:FindFirstAncestorOfClass("Tool")
+                if isTrackedAttackerTool(tool) then
+                    watchSound(player, descendant, tool)
+                elseif not tool then
+                    watchUnarmedMeleeSound(player, descendant, character)
+                end
+            end
+        end
+        rememberConnection(character.DescendantAdded, function(descendant)
+            if not shootBackEnabled then return end
+            if descendant:IsA("Tool") then
+                watchTool(player, descendant)
+            elseif descendant:IsA("Sound") then
+                local tool = descendant:FindFirstAncestorOfClass("Tool")
+                if isTrackedAttackerTool(tool) then
+                    watchSound(player, descendant, tool)
+                elseif not tool then
+                    watchUnarmedMeleeSound(player, descendant, character)
+                end
+            end
+        end)
+    end
+
+    local function watchPlayer(player)
+        if player == LocalPlayer then return end
+        if player.Character then watchCharacter(player, player.Character) end
+        rememberConnection(player.CharacterAdded, function(character)
+            task.delay(0.12, function()
+                if shootBackEnabled and player.Parent == local_players then
+                    watchCharacter(player, character)
+                end
+            end)
+        end)
+    end
+
+    local function collectPlayersInPayload(value, output, seen, depth)
+        if depth > 4 or value == nil then return end
+        local direct = findPlayer(value)
+        if direct then
+            output[direct] = true
+            return
+        end
+        if type(value) ~= "table" or seen[value] then return end
+        seen[value] = true
+        for key, child in pairs(value) do
+            collectPlayersInPayload(key, output, seen, depth + 1)
+            collectPlayersInPayload(child, output, seen, depth + 1)
+        end
+    end
+
+    local function watchDamageRemote(remote)
+        if not remote or not remote:IsA("RemoteEvent") or watchedRemotes[remote] then return end
+        local name = normalizeName(remote.Name)
+        local interesting = name == "meleeevent"
+            or name:find("damage", 1, true)
+            or name:find("hurt", 1, true)
+            or name:find("attacker", 1, true)
+            or name:find("shooter", 1, true)
+            or name:find("bullet", 1, true)
+            or name:find("projectile", 1, true)
+            or name:find("melee", 1, true)
+            or name:find("playerdamage", 1, true)
+            or name:find("weaponhit", 1, true)
+            or name:find("registerhit", 1, true)
+            or name:find("hitremote", 1, true)
+            or name:find("damageevent", 1, true)
+            or name:find("damageremote", 1, true)
+            or name == "playerhit" or name == "hitmarker"
+            or name == "damageindicator" or name == "hit"
+            or name == "takedamage"
+        if not interesting then return end
+        watchedRemotes[remote] = true
+        rememberConnection(remote.OnClientEvent, function(...)
+            if not shootBackEnabled then return end
+            local args = {...}
+            local controller = nil
+            if type(joker.getActiveFormationController) == "function" then
+                local okController, activeController = pcall(joker.getActiveFormationController)
+                if okController then controller = activeController end
+            end
+            local function recordVictim(victimPlayer)
+                if not victimPlayer or victimPlayer.Parent ~= local_players then return end
+                local attacker, victimMatch = nil, false
+                local playersInPayload = {}
+                for _, argument in ipairs(args) do
+                    local foundAttacker, foundVictim = nil, false
+                    if type(argument) == "table" then
+                        foundAttacker, foundVictim = readDamagePayload(argument, {}, 0, victimPlayer)
+                    end
+                    attacker = attacker or foundAttacker
+                    victimMatch = victimMatch or foundVictim
+                    collectPlayersInPayload(argument, playersInPayload, {}, 0)
+                end
+                if playersInPayload[victimPlayer] then
+                    local onlyOther, count = nil, 0
+                    for candidate in pairs(playersInPayload) do
+                        if candidate ~= victimPlayer then
+                            onlyOther = candidate
+                            count += 1
+                        end
+                    end
+                    if count == 1 then
+                        attacker = attacker or onlyOther
+                        victimMatch = true
+                    end
+                end
+                if attacker and attacker ~= victimPlayer and attacker ~= LocalPlayer and victimMatch then
+                    local byVictim = recentRemoteAttackersByVictim[victimPlayer]
+                    if not byVictim then
+                        byVictim = setmetatable({}, {__mode = "k"})
+                        recentRemoteAttackersByVictim[victimPlayer] = byVictim
+                    end
+                    byVictim[attacker] = os.clock()
+                    if victimPlayer == LocalPlayer then
+                        recentRemoteAttackers[attacker] = byVictim[attacker]
+                    end
+                end
+            end
+            recordVictim(LocalPlayer)
+            if controller and controller ~= LocalPlayer then recordVictim(controller) end
+        end)
+    end
+
+    local function watchRemoteFolder(folder)
+        if not folder then return end
+        for _, descendant in ipairs(folder:GetDescendants()) do
+            watchDamageRemote(descendant)
+        end
+        rememberConnection(folder.DescendantAdded, watchDamageRemote)
+    end
+
+    local function startWorldMonitoring()
+        disconnectWorldMonitoring()
+        worldMonitoringActive = true
+        for _, player in ipairs(local_players:GetPlayers()) do watchPlayer(player) end
+        rememberConnection(local_players.PlayerAdded, watchPlayer)
+        -- One bounded startup scan catches damage/hit remotes even when the
+        -- experience nests them outside the conventional GunRemotes/Remotes folders.
+        for _, descendant in ipairs(replicated_storage:GetDescendants()) do
+            watchDamageRemote(descendant)
+        end
+        rememberConnection(replicated_storage.DescendantAdded, watchDamageRemote)
+    end
+
+    local function scanAttackerContainer(container, victimPlayer)
+        if not container then return nil end
+        victimPlayer = victimPlayer or LocalPlayer
+        for _, name in ipairs(attackerAttributeNames) do
+            local player = findPlayer(container:GetAttribute(name))
+            if player and player ~= LocalPlayer and player ~= victimPlayer then return player end
+        end
+        local ok, attributes = pcall(function() return container:GetAttributes() end)
+        if ok then
+            for name, value in pairs(attributes) do
+                if isAttackerKey(name) then
+                    local player = findPlayer(value)
+                    if player and player ~= LocalPlayer and player ~= victimPlayer then return player end
+                end
+            end
+        end
+        -- Most damage tags are direct children. Also check nested metadata folders;
+        -- this runs only after local health decreases, not on a frame/render loop.
+        local function playerFromTag(tag)
+            if not tag or not isAttackerKey(tag.Name) then return nil end
+            if tag:IsA("ObjectValue") or tag:IsA("StringValue")
+                or tag:IsA("IntValue") or tag:IsA("NumberValue") then
+                local player = findPlayer(tag.Value)
+                if player and player ~= LocalPlayer and player ~= victimPlayer then return player end
+            end
+            return nil
+        end
+        for _, child in ipairs(container:GetChildren()) do
+            local player = playerFromTag(child)
+            if player then return player end
+        end
+        for _, descendant in ipairs(container:GetDescendants()) do
+            local player = playerFromTag(descendant)
+            if player then return player end
+        end
+        return nil
+    end
+
+    local function findPhysicsAttacker(localCharacter, potentialMaxDistance, potentialOnly)
+        local localRoot = localCharacter and localCharacter:FindFirstChild("HumanoidRootPart")
+        if not localRoot then return nil end
+        local targets = {}
+        for _, partName in ipairs({"Head", "UpperTorso", "Torso", "HumanoidRootPart"}) do
+            local part = localCharacter:FindFirstChild(partName)
+            if part and part:IsA("BasePart") then table.insert(targets, part) end
+        end
+        if #targets == 0 then return nil end
+
+        local now = os.clock()
+        local byPlayer = {}
+        local function addCandidate(candidate, score)
+            if not passesShootBackTargetFilter(candidate) then return end
+            local current = byPlayer[candidate]
+            if current == nil or score > current then byPlayer[candidate] = score end
+        end
+
+        -- A gun qualifies as an incoming shot only when its recorded forward path
+        -- passes within three studs of one of the victim's body parts. The shooter
+        -- may be anywhere around the victim; this is a 360-degree victim envelope,
+        -- not a restriction on the direction from which the shooter approaches.
+        for attacker, history in pairs(recentShotHistory) do
+            if passesShootBackTargetFilter(attacker) and attacker.Character then
+                for _, evidence in ipairs(history) do
+                    if evidence and evidence.kind == "gun"
+                        and evidence.character == attacker.Character and evidence.tool then
+                        local age = now - evidence.at
+                        local ageLimit = potentialOnly and POTENTIAL_SHOT_WINDOW or SHOT_SIGNAL_MAX_AGE
+                        local toolName = normalizeName(evidence.tool.Name)
+                        local behavior = normalizeName(evidence.tool:GetAttribute("Behavior"))
+                        if toolName:find("sniper", 1, true) or toolName:find("m700", 1, true)
+                            or behavior:find("sniper", 1, true) then
+                            ageLimit = math.min(ageLimit, 1.6)
+                        end
+                        if age >= 0 and age <= ageLimit and evidence.frame and evidence.position then
+                            local forward = evidence.frame.LookVector
+                            local maxRange = tonumber(evidence.tool:GetAttribute("Range")) or 1000
+                            if maxRange <= 0 then maxRange = 1000 end
+                            for _, targetPart in ipairs(targets) do
+                                local delta = targetPart.Position - evidence.position
+                                local along = delta:Dot(forward)
+                                if along > 0.25 and along <= maxRange then
+                                    local lateral = (delta - forward * along).Magnitude
+                                    if lateral <= SHOT_RAY_RADIUS then
+                                        local score = 5.4 - lateral * 0.55 - age * 0.32
+                                            - math.min(along / 2000, 1) * 0.08
+                                        addCandidate(attacker, score)
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Separate active-fire rule: a fresh firing event within 15 studs qualifies
+        -- even if its shot line is not currently crossing the victim. Keep this
+        -- window short so an old click/animation cannot cause delayed false targeting.
+        local nearbyRadius = math.min(tonumber(potentialMaxDistance) or ACTIVE_FIRE_RADIUS, ACTIVE_FIRE_RADIUS)
+        for attacker, evidence in pairs(recentShotSignals) do
+            if evidence and evidence.kind == "gun"
+                and evidence.character == attacker.Character
+                and evidence.tool and passesShootBackTargetFilter(attacker) then
+                local age = now - evidence.at
+                if age >= 0 and age <= ACTIVE_FIRE_WINDOW then
+                    local attackerRoot = evidence.character and evidence.character:FindFirstChild("HumanoidRootPart")
+                    if attackerRoot then
+                        local distance = (attackerRoot.Position - localRoot.Position).Magnitude
+                        if distance <= nearbyRadius then
+                            local score = 3.55 - age * 2.2 - distance * 0.035
+                            addCandidate(attacker, score)
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Preserve close-range melee attribution, but apply the same Target Teams rule.
+        for attacker, history in pairs(recentShotHistory) do
+            if passesShootBackTargetFilter(attacker) and attacker.Character then
+                for _, evidence in ipairs(history) do
+                    if evidence and evidence.kind == "melee"
+                        and evidence.character == attacker.Character and evidence.tool then
+                        local age = now - evidence.at
+                        if age >= 0 and age <= MELEE_SIGNAL_MAX_AGE then
+                            local attackerRoot = evidence.character:FindFirstChild("HumanoidRootPart")
+                            local frame = evidence.frame or (attackerRoot and attackerRoot.CFrame)
+                            local position = evidence.position or (attackerRoot and attackerRoot.Position)
+                            if attackerRoot and frame and position then
+                                local delta = localRoot.Position - position
+                                local distance = delta.Magnitude
+                                local facing = distance > 0.01 and frame.LookVector:Dot(delta.Unit) or -1
+                                if distance <= MELEE_MAX_RANGE and facing >= -0.40 then
+                                    addCandidate(attacker, 2.20 + facing * 0.25 - distance / 38 - age * 0.28)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        for attacker, evidence in pairs(recentMeleeAnimations) do
+            if evidence and now - evidence.at <= MELEE_SIGNAL_MAX_AGE
+                and evidence.character == attacker.Character and passesShootBackTargetFilter(attacker) then
+                local attackerRoot = evidence.character and evidence.character:FindFirstChild("HumanoidRootPart")
+                local frame = evidence.frame or (attackerRoot and attackerRoot.CFrame)
+                local position = evidence.position or (attackerRoot and attackerRoot.Position)
+                if attackerRoot and frame and position then
+                    local delta = localRoot.Position - position
+                    local distance = delta.Magnitude
+                    local facing = distance > 0.01 and frame.LookVector:Dot(delta.Unit) or -1
+                    if distance <= MELEE_MAX_RANGE and facing >= -0.40 then
+                        addCandidate(attacker, 2.20 + facing * 0.25 - distance / 38 - (now - evidence.at) * 0.28)
+                    end
+                end
+            end
+        end
+
+        local winner, winnerScore, runnerUpScore = nil, -math.huge, -math.huge
+        for candidate, score in pairs(byPlayer) do
+            if score > winnerScore then
+                runnerUpScore = winnerScore
+                winner, winnerScore = candidate, score
+            elseif score > runnerUpScore then
+                runnerUpScore = score
+            end
+        end
+        -- A tie between unrelated nearby shooters is ambiguous: don't shoot randomly.
+        if winnerScore < 1.65 then return nil end
+        if runnerUpScore > -math.huge and winnerScore - runnerUpScore < 0.12 then return nil end
+        return winner
+    end
+
+    local function getAttacker(character, humanoid, victimPlayer)
+        victimPlayer = victimPlayer or LocalPlayer
+        local explicit = scanAttackerContainer(humanoid, victimPlayer)
+            or scanAttackerContainer(character, victimPlayer)
+        if explicit and explicit ~= LocalPlayer and explicit ~= victimPlayer
+            and passesShootBackTargetFilter(explicit) then return explicit end
+
+        local now = os.clock()
+        local newestPlayer, newestTime = nil, 0
+        local secondNewestTime = 0
+        local recentMap = victimPlayer == LocalPlayer and recentRemoteAttackers
+            or recentRemoteAttackersByVictim[victimPlayer] or {}
+        for attacker, timestamp in pairs(recentMap) do
+            if attacker.Parent == local_players and attacker ~= victimPlayer
+                and attacker ~= LocalPlayer and passesShootBackTargetFilter(attacker)
+                and now - timestamp <= REMOTE_ATTACKER_MAX_AGE then
+                if timestamp > newestTime then
+                    secondNewestTime = newestTime
+                    newestPlayer, newestTime = attacker, timestamp
+                elseif timestamp > secondNewestTime then
+                    secondNewestTime = timestamp
+                end
+            end
+        end
+        -- Entries are stored per victim and only when a server event matched that
+        -- victim with one unambiguous attacker; geometry remains the fallback.
+        if newestPlayer and now - newestTime <= 0.75
+            and (secondNewestTime == 0 or newestTime - secondNewestTime >= 0.08) then
+            return newestPlayer
+        end
+        return findPhysicsAttacker(character)
+    end
+
+    local function readAmmo(tool)
+        if not tool then return nil end
+        local observed = nil
+        for _, attributeName in ipairs({"CurrentAmmo", "AmmoInClip", "ClipAmmo", "Ammo", "Local_CurrentAmmo"}) do
+            local value = tool:GetAttribute(attributeName)
+            if type(value) == "number" then
+                observed = value
+                break
+            end
+        end
+        if observed == nil then
+            if ammoShadow[tool] == nil then
+                local maxAmmo = tonumber(tool:GetAttribute("MaxAmmo"))
+                if maxAmmo and maxAmmo > 0 then ammoShadow[tool] = maxAmmo end
+            end
+            return ammoShadow[tool]
+        end
+
+        local previousObserved = ammoObserved[tool]
+        local shadow = ammoShadow[tool]
+        if previousObserved == nil or shadow == nil then
+            ammoObserved[tool] = observed
+            ammoShadow[tool] = observed
+        elseif observed ~= previousObserved then
+            if observed < previousObserved then
+                ammoShadow[tool] = math.min(shadow, observed)
+            else
+                -- An observed increase normally means a completed reload.
+                ammoShadow[tool] = observed
+            end
+            ammoObserved[tool] = observed
+        end
+        return ammoShadow[tool]
+    end
+
+    local function isWeaponReady(tool)
+        if not tool or not tool:IsA("Tool") then return false end
+        if tool.Parent == nil then return false end
+        local reloadSession = tonumber(tool:GetAttribute("Local_ReloadSession")) or 0
+        if reloadSession ~= 0 then return false end
+        local ammo = readAmmo(tool)
+        if type(ammo) == "number" and ammo <= 0 then return false end
+        local enabled = true
+        pcall(function() enabled = tool.Enabled end)
+        return enabled
+    end
+
+    local function matchesWeaponAlias(tool, aliases)
+        if not tool or not tool:IsA("Tool") then return false end
+        local normalized = normalizeName(tool.Name)
+        if aliases[normalized] then return true end
+        for alias in pairs(aliases) do
+            if #alias >= 4 and normalized:find(alias, 1, true) then return true end
+        end
+        return false
+    end
+
+    local function collectWeapons(character, priorityList)
+        local backpack = LocalPlayer:FindFirstChildOfClass("Backpack") or LocalPlayer:FindFirstChild("Backpack")
+        local found = {}
+        local seen = {}
+        -- Keep every matching instance. The equipped copy may be empty while a
+        -- second copy of the same weapon in Backpack still has a full magazine.
+        for _, weaponName in ipairs(priorityList or weaponPriority) do
+            local aliases = weaponAliases[weaponName]
+            for _, container in ipairs({character, backpack}) do
+                if container then
+                    for _, child in ipairs(container:GetChildren()) do
+                        if child:IsA("Tool") and not seen[child] and matchesWeaponAlias(child, aliases) then
+                            seen[child] = true
+                            table.insert(found, {tool = child, name = weaponName})
+                        end
+                    end
+                end
+            end
+        end
+        return found
+    end
+
+    local function isFireOperationActive(continueCheck)
+        if type(continueCheck) == "function" then
+            local ok, result = pcall(continueCheck)
+            return ok and result == true
+        end
+        return shootBackEnabled
+    end
+
+    local function equipTool(tool, character, humanoid, continueCheck)
+        if not tool or not tool.Parent then return false end
+        if tool.Parent == character then return true end
+        local ok = pcall(function() humanoid:EquipTool(tool) end)
+        if not ok then return false end
+        local deadline = os.clock() + 0.7
+        repeat
+            if tool.Parent == character then return true end
+            task.wait(0.025)
+        until os.clock() >= deadline or not isFireOperationActive(continueCheck)
+        return tool.Parent == character
+    end
+
+    local function updateAmmoLabel(tool, ammo)
+        pcall(function()
+            local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local home = playerGui and playerGui:FindFirstChild("Home")
+            local hud = home and home:FindFirstChild("hud")
+            local bottom = hud and hud:FindFirstChild("BottomRightFrame")
+            local gunFrame = bottom and bottom:FindFirstChild("GunFrame")
+            local label = gunFrame and gunFrame:FindFirstChild("BulletsLabel")
+            if not label then return end
+            if tool:GetAttribute("Behavior") == "Sniper" then
+                label.Text = tostring(ammo) .. " | " .. tostring(tool:GetAttribute("StoredAmmo") or 0)
+            else
+                label.Text = tostring(ammo) .. "/" .. tostring(tool:GetAttribute("MaxAmmo") or ammo)
+            end
+        end)
+    end
+
+    local reloadRemote = nil
+    local reloadRemoteMode = nil
+    local function getReloadRemote()
+        if reloadRemote and reloadRemote.Parent then return reloadRemote, reloadRemoteMode end
+        reloadRemote, reloadRemoteMode = nil, nil
+        local folder = replicated_storage:FindFirstChild("GunRemotes")
+        local candidate = folder and folder:FindFirstChild("FuncReload")
+        if candidate and candidate:IsA("RemoteFunction") then
+            reloadRemote, reloadRemoteMode = candidate, "function"
+            return reloadRemote, reloadRemoteMode
+        end
+        for _, name in ipairs({"ReloadEvent", "Reload"}) do
+            candidate = replicated_storage:FindFirstChild(name)
+            if candidate and candidate:IsA("RemoteEvent") then
+                reloadRemote, reloadRemoteMode = candidate, "event"
+                return reloadRemote, reloadRemoteMode
+            elseif candidate and candidate:IsA("RemoteFunction") then
+                reloadRemote, reloadRemoteMode = candidate, "function"
+                return reloadRemote, reloadRemoteMode
+            end
+        end
+        return nil, nil
+    end
+
+    local reloadAttemptAt = setmetatable({}, {__mode = "k"})
+    local function reloadWeapon(tool, epoch, continueCheck)
+        local function operationActive()
+            if type(continueCheck) == "function" then
+                return isFireOperationActive(continueCheck)
+            end
+            return shootBackEnabled and epoch == shootBackEpoch
+        end
+        if not tool or not tool.Parent or not operationActive() then return false end
+        local ammo = readAmmo(tool)
+        if type(ammo) ~= "number" or ammo > 0 then return true end
+        if os.clock() - (reloadAttemptAt[tool] or 0) < 1 then return false end
+        reloadAttemptAt[tool] = os.clock()
+
+        local remote, remoteMode = getReloadRemote()
+        if not remote then return false end
+        local reloadTime = math.clamp(tonumber(tool:GetAttribute("ReloadTime")) or 1, 0.25, 3.5)
+        local session = os.clock()
+        pcall(function() tool:SetAttribute("Local_ReloadSession", session) end)
+        local invokeFinished = false
+        local invokeOK = false
+        task.spawn(function()
+            local ok = pcall(function()
+                if remoteMode == "event" then
+                    remote:FireServer()
+                else
+                    remote:InvokeServer()
+                end
+            end)
+            invokeOK = ok
+            invokeFinished = true
+        end)
+
+        local deadline = os.clock() + reloadTime + 0.35
+        while operationActive() and os.clock() < deadline do
+            local current = readAmmo(tool)
+            local currentSession = tonumber(tool:GetAttribute("Local_ReloadSession")) or 0
+            if type(current) == "number" and current > 0 and currentSession == 0 then
+                return true
+            end
+            task.wait(0.05)
+        end
+
+        if not operationActive() or not tool.Parent then
+            if tonumber(tool:GetAttribute("Local_ReloadSession")) == session then
+                pcall(function() tool:SetAttribute("Local_ReloadSession", 0) end)
+            end
+            return false
+        end
+        local current = readAmmo(tool)
+        if invokeFinished and invokeOK and type(current) == "number" and current <= 0 then
+            -- Maintain a local estimate only; do not forge the replicated Tool attribute.
+            local maxAmmo = tonumber(tool:GetAttribute("MaxAmmo"))
+            if maxAmmo and maxAmmo > 0 then
+                ammoShadow[tool] = maxAmmo
+                current = maxAmmo
+            end
+        end
+        if tonumber(tool:GetAttribute("Local_ReloadSession")) == session then
+            pcall(function() tool:SetAttribute("Local_ReloadSession", 0) end)
+        end
+        return invokeFinished and invokeOK and type(current) == "number" and current > 0
+    end
+
+    local function isExcludedTool(tool, excluded)
+        if type(excluded) == "table" then return excluded[tool] == true end
+        return tool == excluded
+    end
+
+    local function chooseAndEquipWeapon(character, humanoid, epoch, excluded, priorityList, continueCheck)
+        local candidates = collectWeapons(character, priorityList)
+        -- Fixed weapon order; no distance-based shotgun switch or range filter.
+        for _, candidate in ipairs(candidates) do
+            if not isExcludedTool(candidate.tool, excluded)
+                and isWeaponReady(candidate.tool) then
+                if equipTool(candidate.tool, character, humanoid, continueCheck) then
+                    return candidate.tool, candidate.name
+                end
+            end
+        end
+        -- If all magazines are empty, reload candidates in the same fixed priority order.
+        for _, candidate in ipairs(candidates) do
+            if not isExcludedTool(candidate.tool, excluded)
+                and equipTool(candidate.tool, character, humanoid, continueCheck) then
+                if reloadWeapon(candidate.tool, epoch, continueCheck) then
+                    return candidate.tool, candidate.name
+                end
+            end
+        end
+        return nil, nil
+    end
+
+    local function getAimPart(targetCharacter)
+        local partName = get_effective_hit_part(targetCharacter)
+        local part = partName and targetCharacter:FindFirstChild(partName)
+        if part and part:IsA("BasePart") then return part end
+        local head = targetCharacter:FindFirstChild("Head")
+        if head and head:IsA("BasePart") then return head end
+        return targetCharacter:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function getCurrentShootRemote()
+        local folder = replicated_storage:FindFirstChild("GunRemotes")
+        local modern = folder and folder:FindFirstChild("ShootEvent")
+        if modern and modern:IsA("RemoteEvent") then return modern, "modern" end
+        local legacy = replicated_storage:FindFirstChild("ShootEvent")
+        if legacy and legacy:IsA("RemoteEvent") then return legacy, "legacy" end
+        return nil, nil
+    end
+
+    local function getShotOrigin(tool, character, mode)
+        local muzzle = tool and (tool:FindFirstChild("Muzzle", true)
+            or tool:FindFirstChild("MuzzleAttachment", true)
+            or tool:FindFirstChild("BarrelTip", true))
+        if muzzle and muzzle:IsA("Attachment") then return muzzle.WorldPosition end
+        if muzzle and muzzle:IsA("BasePart") then return muzzle.Position end
+        local handle = tool and tool:FindFirstChild("Handle")
+        if handle and handle:IsA("BasePart") then return handle.Position end
+        local head = character and character:FindFirstChild("Head")
+        if head and head:IsA("BasePart") then return head.Position end
+        return character:GetPivot().Position
+    end
+
+    local function makeRaycastParams(character)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {character}
+        params.IgnoreWater = true
+        params.RespectCanCollide = false
+        pcall(function() params.CollisionGroup = "ClientBullet" end)
+        return params
+    end
+
+    local function fireModern(tool, character, targetPart, targetCharacter)
+        local remote, mode = getCurrentShootRemote()
+        if not remote or mode ~= "modern" then return false, "modern ShootEvent unavailable" end
+        local preferred = (forcedFireTarget and forcedFireTarget.Parent and forcedFireTarget)
+            or (rageKillAimTarget and rageKillAimTarget.Parent and rageKillAimTarget)
+            or (shootBackAimTarget and shootBackAimTarget.Parent and shootBackAimTarget) or targetPart
+        local origin = getShotOrigin(tool, character, "modern")
+        local range = math.clamp(tonumber(tool:GetAttribute("Range")) or 1000, 1, 5000)
+        local normalizedToolName = normalizeName(tool.Name)
+        local defaultProjectiles = (normalizedToolName:find("remington870", 1, true)
+            or normalizedToolName:find("shotgun", 1, true)) and 8 or 1
+        local projectileCount = math.clamp(math.floor(tonumber(tool:GetAttribute("ProjectileCount")
+            or tool:GetAttribute("PelletCount") or tool:GetAttribute("BulletsPerShot") or defaultProjectiles)), 1, 16)
+        local spreadRadius = math.clamp(tonumber(tool:GetAttribute("SpreadRadius")) or 0, 0, 1.25)
+        local params = makeRaycastParams(character)
+        local targetParts, seenParts = {}, {}
+        local function addTargetPart(part)
+            if part and part:IsA("BasePart") and part:IsDescendantOf(targetCharacter) and not seenParts[part] then
+                seenParts[part] = true
+                table.insert(targetParts, part)
+            end
+        end
+        addTargetPart(preferred)
+        -- Different rigs and moving targets may make the selected hit part unavailable
+        -- to the ray; try the torso/root before giving up on this weapon.
+        for _, name in ipairs({"UpperTorso", "Torso", "HumanoidRootPart", "Head"}) do
+            addTargetPart(targetCharacter:FindFirstChild(name))
+        end
+        if #targetParts == 0 then return false, "target has no raycastable body part" end
+
+        local chosenBulletData = nil
+        local lastReason = "ClientBullet rays did not intersect the identified attacker"
+        for _, aimTarget in ipairs(targetParts) do
+            local delta = aimTarget.Position - origin
+            if delta.Magnitude > 0.01 then
+                local aimFrame = CFrame.new(origin, aimTarget.Position)
+                local bulletData = table.create(projectileCount)
+                local targetPellets = 0
+                for index = 1, projectileCount do
+                    local directionFrame = aimFrame
+                    if spreadRadius > 0 then
+                        local rollAngle = math.rad(360 - 720 * math.random())
+                        local spreadAngle = math.random() * spreadRadius
+                        directionFrame = aimFrame
+                            * CFrame.Angles(0, 0, rollAngle)
+                            * CFrame.Angles(0, spreadAngle, 0)
+                    end
+                    local direction = directionFrame.LookVector * math.max(range, delta.Magnitude + 2)
+                    local result = workspace:Raycast(origin, direction, params)
+                    local hitInstance = result and result.Instance or nil
+                    local hitPosition = result and result.Position or (origin + direction)
+                    if hitInstance and hitInstance:IsDescendantOf(targetCharacter) then
+                        targetPellets += 1
+                    end
+                    bulletData[index] = {origin, hitPosition, hitInstance}
+                end
+                if targetPellets > 0 then
+                    chosenBulletData = bulletData
+                    break
+                end
+            end
+        end
+        if not chosenBulletData then return false, lastReason end
+
+        -- Current Prison Life modern protocol: a single array of
+        -- {origin, hitPosition, hitPart} projectile records.
+        local ok, err = pcall(function() remote:FireServer(chosenBulletData) end)
+        if not ok then return false, "ShootEvent error: " .. tostring(err) end
+        local ammo = readAmmo(tool)
+        if type(ammo) == "number" then
+            local updated = math.max(0, ammo - 1)
+            ammoShadow[tool] = updated
+            updateAmmoLabel(tool, updated)
+        end
+        return true, "GunRemotes.ShootEvent"
+    end
+
+    local function fireLegacy(tool, character, targetPart, targetCharacter)
+        local remote, mode = getCurrentShootRemote()
+        if not remote or mode ~= "legacy" then return false, "legacy ShootEvent unavailable" end
+        local aimTarget = (forcedFireTarget and forcedFireTarget.Parent and forcedFireTarget)
+            or (rageKillAimTarget and rageKillAimTarget.Parent and rageKillAimTarget)
+            or (shootBackAimTarget and shootBackAimTarget.Parent and shootBackAimTarget) or targetPart
+        local origin = getShotOrigin(tool, character, "legacy")
+        local delta = aimTarget.Position - origin
+        if delta.Magnitude <= 0.01 then return false, "invalid target direction" end
+        local range = math.clamp(tonumber(tool:GetAttribute("Range")) or 1000, 1, 5000)
+        local ray = Ray.new(origin, delta.Unit * math.max(range, delta.Magnitude + 2))
+        local hit, hitPosition = workspace:FindPartOnRay(ray, character)
+        if not hit or not hit:IsDescendantOf(targetCharacter) then
+            return false, "legacy ray did not reach the identified attacker"
+        end
+        local distance = (origin - hitPosition).Magnitude
+        local bulletFrame = CFrame.new(origin, hitPosition) * CFrame.new(0, 0, -distance / 2)
+        local bulletTable = {{
+            Hit = hit,
+            Distance = distance,
+            Cframe = bulletFrame,
+            RayObject = ray,
+        }}
+        local ok, err = pcall(function() remote:FireServer(bulletTable, tool) end)
+        if not ok then return false, "legacy ShootEvent error: " .. tostring(err) end
+        local ammo = readAmmo(tool)
+        if type(ammo) == "number" then
+            local updated = math.max(0, ammo - 1)
+            ammoShadow[tool] = updated
+            updateAmmoLabel(tool, updated)
+        end
+        local soundEvent = replicated_storage:FindFirstChild("SoundEvent")
+        local handle = tool:FindFirstChild("Handle")
+        local sound = handle and (handle:FindFirstChild("FireSound") or handle:FindFirstChild("ShootSound"))
+        if soundEvent and soundEvent:IsA("RemoteEvent") and sound then
+            pcall(function() soundEvent:FireServer(sound, tool) end)
+        end
+        return true, "ReplicatedStorage.ShootEvent"
+    end
+
+    local function fireViaActivation(tool, continueCheck)
+        local beforeAmmo = readAmmo(tool)
+        local sawActivated = false
+        -- Only treat a fresh shooting-state transition as evidence; an attribute
+        -- left true by a previous burst must not make every future call succeed.
+        local sawShoot = false
+        local activatedConnection, stateConnection = nil, nil
+        pcall(function()
+            activatedConnection = tool.Activated:Connect(function() sawActivated = true end)
+        end)
+        pcall(function()
+            stateConnection = tool:GetAttributeChangedSignal("Local_IsShooting"):Connect(function()
+                if tool:GetAttribute("Local_IsShooting") == true then sawShoot = true end
+            end)
+        end)
+        local ok, err = pcall(function() tool:Activate() end)
+        if not ok then
+            if activatedConnection then pcall(function() activatedConnection:Disconnect() end) end
+            if stateConnection then pcall(function() stateConnection:Disconnect() end) end
+            return false, tostring(err)
+        end
+        local deadline = os.clock() + 0.055
+        repeat
+            local nowAmmo = readAmmo(tool)
+            if sawShoot
+                or (type(beforeAmmo) == "number" and type(nowAmmo) == "number" and nowAmmo < beforeAmmo)
+                or (beforeAmmo == nil and sawActivated) then
+                if activatedConnection then pcall(function() activatedConnection:Disconnect() end) end
+                if stateConnection then pcall(function() stateConnection:Disconnect() end) end
+                if type(beforeAmmo) == "number" then
+                    if type(nowAmmo) == "number" and nowAmmo < beforeAmmo then
+                        ammoShadow[tool] = nowAmmo
+                    else
+                        -- Keep magazine rotation deterministic even if the local
+                        -- ammo attribute replicates a frame or two after activation.
+                        ammoShadow[tool] = math.max(0, beforeAmmo - 1)
+                    end
+                end
+                return true, "Tool:Activate"
+            end
+            task.wait(0.005)
+        until os.clock() >= deadline or not isFireOperationActive(continueCheck)
+        if activatedConnection then pcall(function() activatedConnection:Disconnect() end) end
+        if stateConnection then pcall(function() stateConnection:Disconnect() end) end
+        return false, "Tool:Activate produced no firing signal"
+    end
+
+    local function fireWeapon(tool, character, targetPart, continueCheck)
+        if not isFireOperationActive(continueCheck) then
+            return false, "firing operation is no longer active"
+        end
+        if not tool or tool.Parent ~= character or not targetPart or not targetPart.Parent then
+            return false, "weapon or target is no longer valid"
+        end
+        if not isWeaponReady(tool) then return false, "weapon is empty, reloading, or disabled" end
+        local targetCharacter = targetPart:FindFirstAncestorOfClass("Model")
+        if not targetCharacter then return false, "target character unavailable" end
+
+        -- Prefer the game's current shot-event protocol. Tool.Activated can fire
+        -- even when the weapon's own cooldown rejects the shot; using it first
+        -- made the old burst think it had fired when no bullet was submitted.
+        local remote, mode = getCurrentShootRemote()
+        if mode == "modern" then
+            local fired, reason = fireModern(tool, character, targetPart, targetCharacter)
+            if fired then return true, reason end
+            -- Try the normal game input path only after the explicit shot path
+            -- cannot produce a valid record. Silent Aim remains pinned to the
+            -- attacker while this fallback runs.
+            if type(old) == "function" then
+                local activated, activationReason = fireViaActivation(tool, continueCheck)
+                if activated then return true, activationReason end
+                return false, tostring(reason) .. "; activation fallback: " .. tostring(activationReason)
+            end
+            return false, reason
+        elseif mode == "legacy" then
+            local fired, reason = fireLegacy(tool, character, targetPart, targetCharacter)
+            if fired then return true, reason end
+            if type(old) == "function" then
+                local activated, activationReason = fireViaActivation(tool, continueCheck)
+                if activated then return true, activationReason end
+                return false, tostring(reason) .. "; activation fallback: " .. tostring(activationReason)
+            end
+            return false, reason
+        end
+
+        -- Unknown game build: use the normal Tool input path as a last resort.
+        return fireViaActivation(tool, continueCheck)
+    end
+
+    local function getFireInterval(tool, weaponName)
+        -- Laser sets FireRate to 0.035; all retaliation weapons use that cadence,
+        -- including the Remington (no separate slow shotgun override).
+        local laserRate = tonumber(tool and tool:GetAttribute("FireRate"))
+        if laserRate and laserRate > 0 then
+            return math.clamp(laserRate, LASER_FIRE_INTERVAL, 0.65)
+        end
+        return LASER_FIRE_INTERVAL
+    end
+
+    RageKillWeaponAPI.fireUntilTargetDies = function(targetPlayer, continueCheck, operationName)
+        if not targetPlayer or type(continueCheck) ~= "function" then return false end
+        local operationToken = {}
+        while activeWeaponOperation and isFireOperationActive(continueCheck) do task.wait(0.04) end
+        if not isFireOperationActive(continueCheck) then return false end
+        activeWeaponOperation = operationToken
+        local previousForcedTarget = forcedFireTarget
+        local character = LocalPlayer.Character
+        if not character or not joker.waitForRespawnReady(character) then
+            if activeWeaponOperation == operationToken then activeWeaponOperation = nil; forcedFireTarget = previousForcedTarget end
+            return false
+        end
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not character or not humanoid or humanoid.Health <= 0 then
+            if activeWeaponOperation == operationToken then activeWeaponOperation = nil; forcedFireTarget = previousForcedTarget end
+            return false
+        end
+
+        -- Strict retaliation priority requested for all teams: AK-47, then MP5,
+        -- then M9. Team-based pickup remains owned by the formation .ag worker.
+        local rageKillWeaponPriority = {"AK-47", "MP5", "M9"}
+        local currentTool, currentWeaponName = nil, nil
+        local failedTools = setmetatable({}, {__mode = "k"})
+        local printedShot = false
+        local epoch = shootBackEpoch
+
+        local loopOK, loopError = xpcall(function()
+        while isFireOperationActive(continueCheck) and LocalPlayer.Character == character
+            and activeWeaponOperation == operationToken do
+            local targetCharacter = targetPlayer.Character
+            local targetHumanoid = targetCharacter and targetCharacter:FindFirstChildOfClass("Humanoid")
+            local targetPart = targetCharacter and targetHumanoid and targetHumanoid.Health > 0
+                and getAimPart(targetCharacter) or nil
+            if not targetCharacter or not targetHumanoid or targetHumanoid.Health <= 0
+                or not targetPart or not targetPart:IsA("BasePart") then
+                break
+            end
+
+            rageKillAimTarget = targetPart
+            forcedFireTarget = targetPart
+
+            if not currentTool or currentTool.Parent ~= character or not isWeaponReady(currentTool) then
+                local newTool, newName = chooseAndEquipWeapon(
+                    character, humanoid, epoch, failedTools, rageKillWeaponPriority, continueCheck
+                )
+                if not newTool then
+                    currentTool, currentWeaponName = nil, nil
+                    task.wait(0.05)
+                else
+                    currentTool, currentWeaponName = newTool, newName
+                end
+            end
+
+            if currentTool and currentTool.Parent ~= character
+                and not equipTool(currentTool, character, humanoid, continueCheck) then
+                currentTool, currentWeaponName = nil, nil
+                task.wait(0.025)
+            elseif currentTool and isWeaponReady(currentTool) then
+                rageKillAimTarget = targetPart
+                forcedFireTarget = targetPart
+                local fired, method = fireWeapon(currentTool, character, targetPart, continueCheck)
+                if fired then
+                    if not printedShot then
+                        printedShot = true
+                        print("[Joker GG Scripter] RageKill: firing at " .. targetPlayer.Name
+                            .. " with " .. currentWeaponName .. " via " .. tostring(method))
+                    end
+                    task.wait(getFireInterval(currentTool, currentWeaponName))
+                else
+                    local reason = tostring(method)
+                    if currentTool and reason:find("ShootEvent error", 1, true) then
+                        failedTools[currentTool] = true
+                    end
+                    currentTool, currentWeaponName = nil, nil
+                    task.wait(0.01)
+                end
+            elseif currentTool then
+                currentTool, currentWeaponName = nil, nil
+                task.wait(0.025)
+            end
+        end
+        end, function(problem)
+            if debug and debug.traceback then return debug.traceback(tostring(problem), 2) end
+            return tostring(problem)
+        end)
+
+        rageKillAimTarget = nil
+        if activeWeaponOperation == operationToken then
+            activeWeaponOperation = nil
+            forcedFireTarget = previousForcedTarget
+        end
+        if not loopOK then
+            warn("[Joker GG] firearm operation error (" .. tostring(operationName or "ragekill") .. "): " .. tostring(loopError))
+            return false
+        end
+        return targetPlayer.Character ~= nil
+            and targetPlayer.Character:FindFirstChildOfClass("Humanoid") ~= nil
+            and targetPlayer.Character:FindFirstChildOfClass("Humanoid").Health <= 0
+    end
+
+    local function shootAtAttacker(character, humanoid, attacker, epoch, priority, victimPlayer)
+        priority = tonumber(priority) or 2
+        victimPlayer = victimPlayer or LocalPlayer
+        if not shootBackEnabled or epoch ~= shootBackEpoch then return end
+        if LocalPlayer.Character ~= character or not attacker or attacker == LocalPlayer
+            or attacker == victimPlayer or not passesShootBackTargetFilter(attacker) then return end
+        if activeBurst then
+            if priority < activeBurstPriority then
+                if activeBurstPriority == 2 and activeBurstVictim == LocalPlayer
+                    and activeAttacker and activeAttacker.Parent == local_players then
+                    pendingSelfAttacker = activeAttacker
+                end
+                activeBurstPriority = priority
+                activeBurstVictim = victimPlayer
+                activeAttacker = attacker
+            elseif priority == activeBurstPriority then
+                activeBurstVictim = victimPlayer
+                activeAttacker = attacker
+            elseif priority > activeBurstPriority and priority == 2 then
+                pendingSelfAttacker = attacker
+            end
+            lastDamageAt = os.clock()
+            return
+        end
+        activeBurst = true
+        activeBurstPriority = priority
+        activeBurstVictim = victimPlayer
+        activeAttacker = attacker
+        lastDamageAt = os.clock()
+
+        task.spawn(function()
+            local stopReason = nil
+            local printedShot = false
+            local targetHealthConnection = nil
+            local boundTargetHumanoid = nil
+            local ok, workerError = xpcall(function()
+                local started = os.clock()
+                local currentTool, currentWeaponName = nil, nil
+                local failedTools = setmetatable({}, {__mode = "k"})
+                local observedTargetHealth = nil
+                local lastShotSubmittedAt = 0
+                local lastHealthReportAt = 0
+
+                local function bindTargetHealth(targetHumanoid, targetCharacter)
+                    if targetHealthConnection then
+                        pcall(function() targetHealthConnection:Disconnect() end)
+                        targetHealthConnection = nil
+                    end
+                    observedTargetHealth = targetHumanoid.Health
+                    boundTargetHumanoid = targetHumanoid
+                    targetHealthConnection = targetHumanoid.HealthChanged:Connect(function(currentHealth)
+                        currentHealth = tonumber(currentHealth) or targetHumanoid.Health
+                        local previousHealth = observedTargetHealth
+                        observedTargetHealth = currentHealth
+                        if previousHealth and currentHealth < previousHealth - 0.001
+                            and os.clock() - lastShotSubmittedAt <= 1.5
+                            and os.clock() - lastHealthReportAt >= 0.12 then
+                            lastHealthReportAt = os.clock()
+                            local attributed = scanAttackerContainer(targetHumanoid)
+                                or scanAttackerContainer(targetCharacter)
+                            if attributed == LocalPlayer then
+                                print(string.format("[Joker GG Scripter] Shoot Back: server-replicated target health loss attributed to LocalPlayer (-%.1f HP)", previousHealth - currentHealth))
+                            else
+                                print(string.format("[Joker GG Scripter] Shoot Back: target health decreased after shot submission (-%.1f HP); attacker attribution unavailable", previousHealth - currentHealth))
+                            end
+                        end
+                    end)
+                end
+
+                while shootBackEnabled and epoch == shootBackEpoch
+                    and LocalPlayer.Character == character
+                    and os.clock() - started < BURST_MAX_DURATION do
+
+                    if activeWeaponOperation then
+                        task.wait(0.05)
+                        continue
+                    end
+                    if activeAttacker and activeAttacker ~= attacker then
+                        attacker = activeAttacker
+                        currentTool, currentWeaponName = nil, nil
+                    end
+                    if not attacker or attacker.Parent ~= local_players then
+                        stopReason = "attacker left the server"
+                        break
+                    end
+                    if not passesShootBackTargetFilter(attacker) then
+                        stopReason = "attacker is no longer enabled by Aim Target Teams"
+                        break
+                    end
+                    local targetCharacter = attacker.Character
+                    local targetHumanoid = targetCharacter and targetCharacter:FindFirstChildOfClass("Humanoid")
+                    local targetPart = targetCharacter and getAimPart(targetCharacter)
+                    local root = character:FindFirstChild("HumanoidRootPart")
+                    if not targetCharacter or not targetHumanoid or targetHumanoid.Health <= 0
+                        or not targetPart or not targetPart:IsA("BasePart") or not root then
+                        stopReason = "attacker or target is no longer alive"
+                        break
+                    end
+
+                    shootBackAimTarget = targetPart
+                    if boundTargetHumanoid ~= targetHumanoid or observedTargetHealth == nil then
+                        bindTargetHealth(targetHumanoid, targetCharacter)
+                    end
+
+                    -- Always look for a loaded weapon in priority order before
+                    -- waiting on a reload of the previous magazine.
+                    if not currentTool or currentTool.Parent ~= character or not isWeaponReady(currentTool) then
+                        local newTool, newName = chooseAndEquipWeapon(character, humanoid, epoch, failedTools)
+                        if not newTool and currentTool and currentTool.Parent and not failedTools[currentTool] then
+                            if reloadWeapon(currentTool, epoch) and isWeaponReady(currentTool) then
+                                newTool, newName = currentTool, currentWeaponName
+                            end
+                        end
+                        if not newTool then
+                            currentTool, currentWeaponName = nil, nil
+                            stopReason = "no listed weapon in Backpack or Character could be made ready"
+                            break
+                        end
+                        currentTool, currentWeaponName = newTool, newName
+                    end
+
+                    if currentTool.Parent ~= character and not equipTool(currentTool, character, humanoid) then
+                        currentTool, currentWeaponName = nil, nil
+                        task.wait(0.04)
+                    elseif not isWeaponReady(currentTool) then
+                        local newTool, newName = chooseAndEquipWeapon(character, humanoid, epoch, failedTools)
+                        currentTool, currentWeaponName = newTool, newName
+                        if not currentTool then
+                            stopReason = "magazine empty; no other listed weapon could be made ready"
+                            break
+                        end
+                    else
+                        shootBackAimTarget = targetPart
+                        local fired, method = fireWeapon(currentTool, character, targetPart)
+                        if fired then
+                            lastShotSubmittedAt = os.clock()
+                            if not printedShot then
+                                printedShot = true
+                                print("[Joker GG Scripter] Shoot Back: firing at " .. attacker.Name
+                                    .. " with " .. currentWeaponName .. " via " .. tostring(method))
+                            end
+                            task.wait(getFireInterval(currentTool, currentWeaponName))
+                        else
+                            stopReason = tostring(method)
+                            if currentTool and stopReason:find("ShootEvent error", 1, true) then
+                                failedTools[currentTool] = true
+                            end
+                            -- Skip a tool whose firing protocol failed and test the next
+                            -- fixed-priority candidate on the next iteration.
+                            currentTool, currentWeaponName = nil, nil
+                            task.wait(0.01)
+                        end
+                    end
+                end
+            end, function(message)
+                if debug and debug.traceback then return debug.traceback(tostring(message)) end
+                return tostring(message)
+            end)
+
+            if not ok then
+                stopReason = "retaliation worker error: " .. tostring(workerError)
+            end
+            if targetHealthConnection then
+                pcall(function() targetHealthConnection:Disconnect() end)
+                targetHealthConnection = nil
+                boundTargetHumanoid = nil
+            end
+            if stopReason then
+                warnOnce("fire:" .. stopReason, stopReason)
+            end
+            if not printedShot then
+                warnOnce("notfired", "identified attacker, but no shot was submitted: "
+                    .. tostring(stopReason or "unknown weapon/firing state"))
+            end
+            if epoch == shootBackEpoch then
+                local lastHitAt = lastDamageAt
+                local queuedSelfAttacker = pendingSelfAttacker
+                pendingSelfAttacker = nil
+                shootBackAimTarget = nil
+                activeBurst = false
+                activeAttacker = nil
+                activeBurstPriority = math.huge
+                activeBurstVictim = nil
+                if shootBackEnabled and queuedSelfAttacker and queuedSelfAttacker.Parent == local_players then
+                    task.defer(function()
+                        if shootBackEnabled and epoch == shootBackEpoch and not activeBurst
+                            and LocalPlayer.Character == character then
+                            shootAtAttacker(character, humanoid, queuedSelfAttacker, epoch, 2, LocalPlayer)
+                        end
+                    end)
+                elseif shootBackEnabled and lastHitAt > 0 and os.clock() - lastHitAt < 0.20 then
+                    task.defer(function()
+                        if shootBackEnabled and epoch == shootBackEpoch and not activeBurst
+                            and LocalPlayer.Character == character then
+                            local pendingController = nil
+                            local controller = nil
+                            if type(joker.getActiveFormationController) == "function" then
+                                local okController, activeController = pcall(joker.getActiveFormationController)
+                                if okController then controller = activeController end
+                            end
+                            if controller and controller.Character then
+                                pcall(function()
+                                    pendingController = findPhysicsAttacker(controller.Character, ACTIVE_FIRE_RADIUS, true)
+                                end)
+                            end
+                            if pendingController then
+                                shootAtAttacker(character, humanoid, pendingController, epoch, 1, controller)
+                            else
+                                local pendingAttacker = nil
+                                pcall(function() pendingAttacker = getAttacker(character, humanoid, LocalPlayer) end)
+                                if pendingAttacker then
+                                    shootAtAttacker(character, humanoid, pendingAttacker, epoch, 2, LocalPlayer)
+                                end
+                            end
+                        end
+                    end)
+                end
+            end
+        end)
+    end
+
+    local function handleDamage(character, humanoid)
+        if not shootBackEnabled or LocalPlayer.Character ~= character then return end
+        damageRevision += 1
+        lastDamageAt = os.clock()
+        if resolverRunning then return end
+        resolverRunning = true
+        local epoch = shootBackEpoch
+        task.spawn(function()
+            local attacker = nil
+            local ok, resolverError = xpcall(function()
+                local attempts = 0
+                while attempts < DAMAGE_RETRY_COUNT do
+                    if not shootBackEnabled or epoch ~= shootBackEpoch
+                        or LocalPlayer.Character ~= character or humanoid.Health <= 0 then
+                        break
+                    end
+                    local observedRevision = damageRevision
+                    local candidate = getAttacker(character, humanoid, LocalPlayer)
+                    -- If another hit arrived while this lookup was running, restart
+                    -- against the newest damage window instead of accepting stale evidence.
+                    if observedRevision ~= damageRevision then
+                        attempts = 0
+                    elseif candidate then
+                        attacker = candidate
+                        break
+                    else
+                        attempts += 1
+                        if attempts < DAMAGE_RETRY_COUNT then task.wait(DAMAGE_RETRY_INTERVAL) end
+                    end
+                end
+            end, function(message)
+                if debug and debug.traceback then return debug.traceback(tostring(message)) end
+                return tostring(message)
+            end)
+            if epoch == shootBackEpoch then resolverRunning = false end
+            if not ok then
+                warnOnce("resolvererror", "attacker resolver error: " .. tostring(resolverError))
+                return
+            end
+            if not shootBackEnabled or epoch ~= shootBackEpoch or not attacker then
+                if not attacker then
+                    warnOnce("noattacker", "damage was detected, but no replicated attacker tag or recent shot/melee cue identified a player")
+                end
+                return
+            end
+            lastWarning.noattacker = nil
+            if activeBurst then
+                -- Controller retaliation is priority 1; self retaliation is priority 2.
+                -- Queue own attacker while the controller is being handled.
+                if activeBurstPriority <= 1 then
+                    pendingSelfAttacker = attacker
+                else
+                    activeAttacker = attacker
+                end
+                lastDamageAt = os.clock()
+            else
+                shootAtAttacker(character, humanoid, attacker, epoch, 2, LocalPlayer)
+            end
+        end)
+    end
+
+    local function getActiveFormationController()
+        if type(joker.getActiveFormationController) ~= "function" then return nil end
+        local ok, controller = pcall(joker.getActiveFormationController)
+        if ok and controller and controller.Parent == local_players and controller ~= LocalPlayer then
+            return controller
+        end
+        return nil
+    end
+
+    local function handleControllerDamage(controller, character, humanoid)
+        if not shootBackEnabled or not controller or not character or not humanoid
+            or getActiveFormationController() ~= controller then return end
+        controllerDamageRevision += 1
+        if controllerResolverRunning then return end
+        controllerResolverRunning = true
+        local epoch = shootBackEpoch
+        task.spawn(function()
+            local attacker = nil
+            local ok, resolverError = xpcall(function()
+                local attempts = 0
+                while attempts < DAMAGE_RETRY_COUNT do
+                    if not shootBackEnabled or epoch ~= shootBackEpoch
+                        or getActiveFormationController() ~= controller
+                        or controller.Character ~= character then
+                        break
+                    end
+                    local observedRevision = controllerDamageRevision
+                    local candidate = getAttacker(character, humanoid, controller)
+                    if observedRevision ~= controllerDamageRevision then
+                        attempts = 0
+                    elseif candidate then
+                        attacker = candidate
+                        break
+                    else
+                        attempts += 1
+                        if attempts < DAMAGE_RETRY_COUNT then task.wait(DAMAGE_RETRY_INTERVAL) end
+                    end
+                end
+            end, function(message)
+                if debug and debug.traceback then return debug.traceback(tostring(message)) end
+                return tostring(message)
+            end)
+            if epoch == shootBackEpoch then controllerResolverRunning = false end
+            if not ok then
+                warnOnce("controllerresolvererror", "controller attacker resolver error: " .. tostring(resolverError))
+                return
+            end
+            local localCharacter = LocalPlayer.Character
+            local localHumanoid = localCharacter and localCharacter:FindFirstChildOfClass("Humanoid")
+            if attacker and shootBackEnabled and epoch == shootBackEpoch
+                and getActiveFormationController() == controller
+                and localCharacter and localHumanoid and localHumanoid.Health > 0 then
+                lastWarning.noattacker = nil
+                shootAtAttacker(localCharacter, localHumanoid, attacker, epoch, 1, controller)
+            end
+        end)
+    end
+
+    local function startControllerMonitoring()
+        controllerMonitorGeneration += 1
+        local monitorToken = controllerMonitorGeneration
+        local epoch = shootBackEpoch
+        task.spawn(function()
+            local watchedController, watchedCharacter, watchedHumanoid = nil, nil, nil
+            local previousHealth = nil
+            local nextPotentialScan = 0
+            while shootBackEnabled and epoch == shootBackEpoch
+                and monitorToken == controllerMonitorGeneration do
+                local controller = getActiveFormationController()
+                local controllerCharacter = controller and controller.Character or nil
+                local controllerHumanoid = controllerCharacter
+                    and controllerCharacter:FindFirstChildOfClass("Humanoid") or nil
+                if controller ~= watchedController or controllerCharacter ~= watchedCharacter
+                    or controllerHumanoid ~= watchedHumanoid then
+                    watchedController, watchedCharacter, watchedHumanoid = controller, controllerCharacter, controllerHumanoid
+                    previousHealth = controllerHumanoid and controllerHumanoid.Health or nil
+                    nextPotentialScan = 0
+                elseif controller and controllerCharacter and controllerHumanoid then
+                    local currentHealth = controllerHumanoid.Health
+                    if previousHealth and currentHealth < previousHealth - 0.001 then
+                        previousHealth = currentHealth
+                        handleControllerDamage(controller, controllerCharacter, controllerHumanoid)
+                    elseif previousHealth == nil or currentHealth > previousHealth then
+                        previousHealth = currentHealth
+                    end
+                else
+                    watchedController, watchedCharacter, watchedHumanoid = controller, controllerCharacter, controllerHumanoid
+                    previousHealth = controllerHumanoid and controllerHumanoid.Health or nil
+                end
+
+                -- y0ungDare: the proactive scan for nearby firing players was
+                -- removed. It made bots shoot other bots and bystanders near the
+                -- controller. Shoot Back now acts only after real damage.
+                task.wait(0.025)
+            end
+        end)
+    end
+
+    local function disconnectHealth()
+        if healthConnection then
+            pcall(function() healthConnection:Disconnect() end)
+            healthConnection = nil
+        end
+        if healthPropertyConnection then
+            pcall(function() healthPropertyConnection:Disconnect() end)
+            healthPropertyConnection = nil
+        end
+    end
+
+    local function bindCharacter(character)
+        disconnectHealth()
+        if not shootBackEnabled or not character or LocalPlayer.Character ~= character then return end
+        local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 8)
+        if not humanoid or not humanoid:IsA("Humanoid") or not shootBackEnabled or LocalPlayer.Character ~= character then return end
+        local previousHealth = humanoid.Health
+        local function observeHealth(currentHealth)
+            currentHealth = tonumber(currentHealth) or humanoid.Health
+            if currentHealth < previousHealth - 0.001 then
+                previousHealth = currentHealth
+                handleDamage(character, humanoid)
+            elseif currentHealth > previousHealth then
+                -- Healing/reset updates the baseline but does not trigger retaliation.
+                previousHealth = currentHealth
+            end
+        end
+        healthConnection = humanoid.HealthChanged:Connect(observeHealth)
+        healthPropertyConnection = humanoid:GetPropertyChangedSignal("Health"):Connect(function()
+            observeHealth(humanoid.Health)
+        end)
+    end
+
+    local function setShootBack(enabled)
+        enabled = enabled == true
+        if enabled == shootBackEnabled then
+            if not enabled then return end
+            -- The requested state is already ON, but the health/world listener
+            -- may have been lost during a respawn or another feature's teardown.
+            if not worldMonitoringActive then startWorldMonitoring() end
+            startControllerMonitoring()
+            if not characterConnection or not characterConnection.Connected then
+                characterConnection = LocalPlayer.CharacterAdded:Connect(function(character)
+                    disconnectHealth()
+                    if shootBackEnabled then
+                        task.spawn(function()
+                            if joker.waitForRespawnReady(character) and shootBackEnabled
+                                and LocalPlayer.Character == character then
+                                bindCharacter(character)
+                            end
+                        end)
+                    end
+                end)
+            end
+            local currentCharacter = LocalPlayer.Character
+            if currentCharacter and (not healthConnection or not healthConnection.Connected) then
+                task.spawn(function()
+                    if joker.waitForRespawnReady(currentCharacter) and shootBackEnabled
+                        and LocalPlayer.Character == currentCharacter then
+                        bindCharacter(currentCharacter)
+                    end
+                end)
+            end
+            return
+        end
+        shootBackEnabled = enabled
+        shootBackEpoch += 1
+        controllerMonitorGeneration += 1
+        resolverRunning = false
+        controllerResolverRunning = false
+        damageRevision = 0
+        controllerDamageRevision = 0
+        activeBurst = false
+        activeBurstPriority = math.huge
+        activeBurstVictim = nil
+        pendingSelfAttacker = nil
+        lastDamageAt = 0
+        activeAttacker = nil
+        shootBackAimTarget = nil
+
+        if not enabled then
+            disconnectHealth()
+            if characterConnection then
+                pcall(function() characterConnection:Disconnect() end)
+                characterConnection = nil
+            end
+            disconnectWorldMonitoring()
+            print("[Joker GG Scripter] Shoot Back disabled; listeners disconnected")
+            return
+        end
+
+        lastWarning = {}
+        startWorldMonitoring()
+        startControllerMonitoring()
+        characterConnection = LocalPlayer.CharacterAdded:Connect(function(character)
+            disconnectHealth()
+            if shootBackEnabled then
+                task.spawn(function()
+                    if joker.waitForRespawnReady(character) and shootBackEnabled
+                        and LocalPlayer.Character == character then
+                        bindCharacter(character)
+                    end
+                end)
+            end
+        end)
+        local character = LocalPlayer.Character
+        if character then
+            task.spawn(function()
+                if joker.waitForRespawnReady(character) and shootBackEnabled
+                    and LocalPlayer.Character == character then
+                    bindCharacter(character)
+                end
+            end)
+        end
+        local remote, mode = getCurrentShootRemote()
+        print("[Joker GG Scripter] Shoot Back enabled; firing protocol: " .. tostring(mode or "Tool activation fallback") .. "; attacker monitoring is event-driven")
+        if not remote then
+            warnOnce("noremote", "no known ShootEvent is present; only normal Tool activation can be attempted")
+        end
+    end
+
+    y0ungDareMenuv45.Destroying:Connect(function()
+        if shootBackEnabled then setShootBack(false) else disconnectWorldMonitoring() end
+    end)
+
+    return setShootBack, getAttacker
+end)()
 
         y0ungDareMenuv45.Destroying:Connect(function()
             stopProtectMonitoring()
@@ -28046,7 +30432,7 @@ end
             {".unautohvh username/nickname", "stop AutoHvH for that player only", "detener AutoHvH solo para ese jugador", "arrêter AutoHvH pour ce joueur seulement", "そのプレイヤーだけAutoHvHを停止", "仅停止对该玩家的 AutoHvH", "AutoHvH nur für diesen Spieler stoppen"},
             {".cmds", "open the draggable command list", "abrir la lista de comandos", "ouvrir la liste des commandes", "コマンド一覧を開く", "打开可拖动的命令列表", "Befehlsliste öffnen"},
             {".kill username", "repeat attack", "repetir ataque", "attaquer à répétition", "繰り返し攻撃", "重复攻击", "Wiederholt angreifen"},
-            {".revenge", "toggle RageKill on whoever kills the controller", "activar/desactivar RageKill contra quien mate al controlador", "activer/désactiver RageKill contre le tueur du contrôleur", "操作する人を倒した相手にRageKillを切替", "切换对杀死控制者的玩家执行 RageKill", "RageKill gegen den Killer des Steuernden umschalten"},
+            {".protect [username]", "toggle Shoot Back + RageKill for the controller, or protect that player", "activar/desactivar RageKill contra quien mate al controlador", "activer/désactiver RageKill contre le tueur du contrôleur", "操作する人を倒した相手にRageKillを切替", "切换对杀死控制者的玩家执行 RageKill", "RageKill gegen den Killer des Steuernden umschalten"},
             {".orbit", "circle the controller", "rodear al controlador", "tourner autour du contrôleur", "操作する人の周囲を回る", "围绕控制者旋转", "Steuernden umkreisen"},
             {".orbit username", "circle that player", "rodear a ese jugador", "tourner autour du joueur", "そのプレイヤーの周囲を回る", "围绕该玩家旋转", "Spieler umkreisen"},
             {".bring", "teleport bots to controller", "teletransportar bots al controlador", "téléporter les bots au contrôleur", "ボットを操作する人へ転送", "将机器人传送至控制者", "Bots zum Steuernden teleportieren"},
@@ -28102,6 +30488,183 @@ end
         ydConnect(Players.PlayerRemoving, function(other)
             if other == selectedController then refreshController() end
         end)
+        -- Auto roster: when Bot Listener turns ON, every listener writes its
+        -- username to a shared file. Every listener reads it and marks the fresh
+        -- listeners as bots, so .bots does not need to be typed. Manual .bots
+        -- entries are kept.
+        local BOT_ROSTER_FILE = "yd_bot_listeners.json"
+        local botRosterWorkerGeneration = 0
+        local autoRosterIds = {}
+        local function readBotRosterFile()
+            if type(readfile) ~= "function" then return {} end
+            local ok, raw = pcall(readfile, BOT_ROSTER_FILE)
+            if not ok or type(raw) ~= "string" or raw == "" or #raw > 4096 then return {} end
+            local okDec, data = pcall(function() return HttpService:JSONDecode(raw) end)
+            if okDec and type(data) == "table" then return data end
+            return {}
+        end
+        local function writeBotRosterFile(entries)
+            if type(writefile) ~= "function" then return end
+            local okEnc, encoded = pcall(function() return HttpService:JSONEncode(entries) end)
+            if okEnc and type(encoded) == "string" then pcall(writefile, BOT_ROSTER_FILE, encoded) end
+        end
+        local function stopBotAutoRoster()
+            botRosterWorkerGeneration += 1
+            for userId in pairs(autoRosterIds) do listenerRoster[userId] = nil end
+            table.clear(autoRosterIds)
+            local entries = readBotRosterFile()
+            if entries[player.Name] then
+                entries[player.Name] = nil
+                writeBotRosterFile(entries)
+            end
+        end
+        local function startBotAutoRoster()
+            botRosterWorkerGeneration += 1
+            local generation = botRosterWorkerGeneration
+            task.spawn(function()
+                while ydAlive and botMode and generation == botRosterWorkerGeneration do
+                    local now = os.time()
+                    local entries = readBotRosterFile()
+                    local fresh, freshIds = {}, {}
+                    for name, ts in pairs(entries) do
+                        if type(name) == "string" and type(ts) == "number" and now - ts <= 8 then
+                            fresh[name] = ts
+                            local candidate = Players:FindFirstChild(name)
+                            if candidate and candidate:IsA("Player") and candidate ~= player
+                                and candidate ~= selectedController then
+                                freshIds[candidate.UserId] = true
+                            end
+                        end
+                    end
+                    fresh[player.Name] = now
+                    writeBotRosterFile(fresh)
+                    for userId in pairs(autoRosterIds) do listenerRoster[userId] = nil end
+                    table.clear(autoRosterIds)
+                    for userId in pairs(freshIds) do
+                        autoRosterIds[userId] = true
+                        listenerRoster[userId] = true
+                    end
+                    rosterConfigured = true
+                    task.wait(1.2 + math.random() * 0.6)
+                end
+                -- Remove this listener from the shared list after it turns off.
+                local entries = readBotRosterFile()
+                if entries[player.Name] then
+                    entries[player.Name] = nil
+                    writeBotRosterFile(entries)
+                end
+            end)
+        end
+        -- MP5 auto-get/equip worker. Used by .autoguns and started together
+        -- with Bot Listener (turns off when Bot Listener turns off).
+        local function setBotAutoG(enable)
+            enable = enable == true
+            -- Enabling again restarts the worker (for example after a controller change).
+            if not enable and not botFollowState.autoGuns then return end
+            botFollowState.autoGuns = enable
+            botFollowState.autoGunsGeneration = botFollowState.autoGunsGeneration + 1
+            if not enable then
+                botFollowState.autoGunsBusy = false
+                return
+            end
+            local generation = botFollowState.autoGunsGeneration
+            task.spawn(function()
+                local seenCharacter = nil
+                while ydAlive and botMode and botFollowState.autoGuns
+                    and generation == botFollowState.autoGunsGeneration do
+                    local c = player.Character
+                    if c and c ~= seenCharacter then
+                        seenCharacter = c
+                        c:WaitForChild("Humanoid", 10)
+                        c:WaitForChild("HumanoidRootPart", 10)
+                        player:WaitForChild("Backpack", 10)
+                        -- Spread six bots across the rack instead of making
+                        -- every client touch the MP5 giver on the same frame.
+                        task.wait(0.65 + ((activeSlot() - 1) * 0.35))
+                    end
+
+                    local h = c and c:FindFirstChildOfClass("Humanoid")
+                    local root = c and c:FindFirstChild("HumanoidRootPart")
+                    local backpack = player:FindFirstChildOfClass("Backpack")
+                    if c == player.Character and h and h.Health > 0 and root and backpack then
+                        local mp5 = c:FindFirstChild("MP5") or backpack:FindFirstChild("MP5")
+                        if not mp5 then
+                            -- Same wait as the Respawn at Death Location code:
+                            -- Criminals must finish spawn protection before moving.
+                            task.wait(0.5)
+                            while ydAlive and botMode and botFollowState.autoGuns
+                                and generation == botFollowState.autoGunsGeneration
+                                and c == player.Character and h.Health > 0
+                                and player.Team and player.Team.Name == "Criminals"
+                                and c:FindFirstChildWhichIsA("ForceField", true) do
+                                task.wait(0.1)
+                            end
+                            local home = root.CFrame
+                            local mp5Pos = Vector3.new(814, 104, 2230)
+                            botFollowState.autoGunsBusy = true
+
+                            -- Hold movement priority while collecting so the
+                            -- Heartbeat follow/attack loop cannot pull us away.
+                            for attempt = 1, 4 do
+                                if not botFollowState.autoGuns or generation ~= botFollowState.autoGunsGeneration
+                                    or c ~= player.Character or h.Health <= 0 then break end
+
+                                root.CFrame = CFrame.new(mp5Pos)
+                                root.AssemblyLinearVelocity = Vector3.zero
+                                root.AssemblyAngularVelocity = Vector3.zero
+                                task.wait(0.22)
+
+                                if type(firetouchinterest) == "function" then
+                                    pcall(function()
+                                        for _, obj in ipairs(workspace:GetDescendants()) do
+                                            if obj:IsA("TouchTransmitter")
+                                                and obj.Parent and obj.Parent:IsA("BasePart")
+                                                and (obj.Parent.Position - mp5Pos).Magnitude < 5 then
+                                                firetouchinterest(root, obj.Parent, 0)
+                                                task.wait(0.05)
+                                                firetouchinterest(root, obj.Parent, 1)
+                                            end
+                                        end
+                                    end)
+                                end
+
+                                local deadline = os.clock() + 1.1
+                                repeat
+                                    task.wait(0.1)
+                                    mp5 = c:FindFirstChild("MP5") or backpack:FindFirstChild("MP5")
+                                until mp5 or os.clock() >= deadline or c ~= player.Character or h.Health <= 0
+
+                                if mp5 then break end
+                                task.wait(0.25 + ((activeSlot() - 1) * 0.08))
+                            end
+
+                            if c == player.Character and root.Parent and h.Health > 0 then
+                                root.CFrame = home
+                                root.AssemblyLinearVelocity = Vector3.zero
+                                root.AssemblyAngularVelocity = Vector3.zero
+                            end
+                            botFollowState.autoGunsBusy = false
+                            mp5 = c:FindFirstChild("MP5") or backpack:FindFirstChild("MP5")
+                        end
+
+                        if mp5 and mp5:IsA("Tool") and mp5.Parent == backpack then
+                            pcall(function() h:EquipTool(mp5) end)
+                            -- Original Rapid Fire values for the newly acquired MP5.
+                            mp5:SetAttribute("GunModEnabled", true)
+                            mp5:SetAttribute("FastFirerateEnabled", true)
+                            mp5:SetAttribute("AutoFire", true)
+                            mp5:SetAttribute("FireRate", 100 / 1000)
+                            mp5:SetAttribute("FireRateSlider", 100)
+                            botFollowState.botShotsSinceReload = 0
+                        end
+                    else
+                        botFollowState.autoGunsBusy = false
+                    end
+                    task.wait(0.25)
+                end
+                botFollowState.autoGunsBusy = false
+            end)
+        end
         botModeButton.Activated:Connect(function()
             refreshController()
             if not botMode and not selectedController then
@@ -28110,7 +30673,14 @@ end
             end
             botMode = not botMode
             setBotListenerUtilities(botMode)
-            if not botMode then
+            if botMode then
+                -- Bot Listener ON now also enables the bot roster (.bots) and
+                -- MP5 auto-get/equip (.autoguns) for this bot.
+                startBotAutoRoster()
+                setBotAutoG(true)
+            else
+                stopBotAutoRoster()
+                setBotAutoG(false)
                 local currentRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
                 clearBotRelative(currentRoot)
                 botFollowing = false
@@ -28368,11 +30938,11 @@ end
                 stopProtectMonitoring()
                 botRevenge = false
                 stopRevengeMonitoring()
+                setShootBack(false)
                 stopBotAutoHvH()
                 botAutoArrest = false
-                botFollowState.autoGuns = false
-                botFollowState.autoGunsBusy = false
-                botFollowState.autoGunsGeneration = botFollowState.autoGunsGeneration + 1
+                setBotAutoG(false)
+                revengeTarget = nil
                 -- Anti-AFK, Anti-Taze, Anti-Kick and Anti-Sit remain active while Bot Listener is ON.
                 botArrestGeneration = botArrestGeneration + 1
                 orbitStart = 0
@@ -28401,127 +30971,37 @@ end
             elseif command == "autoguns" then
                 -- Toggle MP5-only auto-get/equip. The worker persists through death
                 -- and repeats the trip after every respawn until toggled off or .stop.
-                botFollowState.autoGuns = not botFollowState.autoGuns
-                botFollowState.autoGunsGeneration = botFollowState.autoGunsGeneration + 1
-                if botFollowState.autoGuns then
-                    local generation = botFollowState.autoGunsGeneration
-                    task.spawn(function()
-                        local seenCharacter = nil
-                        while ydAlive and botMode and botFollowState.autoGuns
-                            and generation == botFollowState.autoGunsGeneration do
-                            local c = player.Character
-                            if c and c ~= seenCharacter then
-                                seenCharacter = c
-                                c:WaitForChild("Humanoid", 10)
-                                c:WaitForChild("HumanoidRootPart", 10)
-                                player:WaitForChild("Backpack", 10)
-                                -- Spread six bots across the rack instead of making
-                                -- every client touch the MP5 giver on the same frame.
-                                task.wait(0.65 + ((activeSlot() - 1) * 0.35))
-                            end
-
-                            local h = c and c:FindFirstChildOfClass("Humanoid")
-                            local root = c and c:FindFirstChild("HumanoidRootPart")
-                            local backpack = player:FindFirstChildOfClass("Backpack")
-                            if c == player.Character and h and h.Health > 0 and root and backpack then
-                                local mp5 = c:FindFirstChild("MP5") or backpack:FindFirstChild("MP5")
-                                if not mp5 then
-                                    -- Same wait as the Respawn at Death Location code:
-                                    -- Criminals must finish spawn protection before moving.
-                                    task.wait(0.5)
-                                    while ydAlive and botMode and botFollowState.autoGuns
-                                        and generation == botFollowState.autoGunsGeneration
-                                        and c == player.Character and h.Health > 0
-                                        and player.Team and player.Team.Name == "Criminals"
-                                        and c:FindFirstChildWhichIsA("ForceField", true) do
-                                        task.wait(0.1)
-                                    end
-                                    local home = root.CFrame
-                                    local mp5Pos = Vector3.new(814, 104, 2230)
-                                    botFollowState.autoGunsBusy = true
-
-                                    -- Hold movement priority while collecting so the
-                                    -- Heartbeat follow/attack loop cannot pull us away.
-                                    for attempt = 1, 4 do
-                                        if not botFollowState.autoGuns or generation ~= botFollowState.autoGunsGeneration
-                                            or c ~= player.Character or h.Health <= 0 then break end
-
-                                        root.CFrame = CFrame.new(mp5Pos)
-                                        root.AssemblyLinearVelocity = Vector3.zero
-                                        root.AssemblyAngularVelocity = Vector3.zero
-                                        task.wait(0.22)
-
-                                        if type(firetouchinterest) == "function" then
-                                            pcall(function()
-                                                for _, obj in ipairs(workspace:GetDescendants()) do
-                                                    if obj:IsA("TouchTransmitter")
-                                                        and obj.Parent and obj.Parent:IsA("BasePart")
-                                                        and (obj.Parent.Position - mp5Pos).Magnitude < 5 then
-                                                        firetouchinterest(root, obj.Parent, 0)
-                                                        task.wait(0.05)
-                                                        firetouchinterest(root, obj.Parent, 1)
-                                                    end
-                                                end
-                                            end)
-                                        end
-
-                                        local deadline = os.clock() + 1.1
-                                        repeat
-                                            task.wait(0.1)
-                                            mp5 = c:FindFirstChild("MP5") or backpack:FindFirstChild("MP5")
-                                        until mp5 or os.clock() >= deadline or c ~= player.Character or h.Health <= 0
-
-                                        if mp5 then break end
-                                        task.wait(0.25 + ((activeSlot() - 1) * 0.08))
-                                    end
-
-                                    if c == player.Character and root.Parent and h.Health > 0 then
-                                        root.CFrame = home
-                                        root.AssemblyLinearVelocity = Vector3.zero
-                                        root.AssemblyAngularVelocity = Vector3.zero
-                                    end
-                                    botFollowState.autoGunsBusy = false
-                                    mp5 = c:FindFirstChild("MP5") or backpack:FindFirstChild("MP5")
-                                end
-
-                                if mp5 and mp5:IsA("Tool") and mp5.Parent == backpack then
-                                    pcall(function() h:EquipTool(mp5) end)
-                                    -- Original Rapid Fire values for the newly acquired MP5.
-                                    mp5:SetAttribute("GunModEnabled", true)
-                                    mp5:SetAttribute("FastFirerateEnabled", true)
-                                    mp5:SetAttribute("AutoFire", true)
-                                    mp5:SetAttribute("FireRate", 100 / 1000)
-                                    mp5:SetAttribute("FireRateSlider", 100)
-                                    botFollowState.botShotsSinceReload = 0
-                                end
-                            else
-                                botFollowState.autoGunsBusy = false
-                            end
-                            task.wait(0.25)
-                        end
-                        botFollowState.autoGunsBusy = false
-                    end)
-                end
+                setBotAutoG(not botFollowState.autoGuns)
+                print("[y0ungDare Bot] .autoguns = " .. (botFollowState.autoGuns and "ON" or "OFF"))
             elseif command == "protect" then
-                local target = argument == "" and sender or findCommandPlayer(argument)
-                if target and target ~= player then
-                    stopProtectMonitoring()
-                    botRevenge = false
-                    stopRevengeMonitoring()
-                    protectedPlayer, botLeader, botFollowing = target, target, true
-                    botAttackTarget, autoDefend, botOrbit = nil, true, true
-                    botAutoArrest = false
-                    botArrestGeneration = botArrestGeneration + 1
-                    orbitStart = os.clock()
-                    startProtectMonitoring()
-                end
-            elseif command == "revenge" then
-                -- Toggle RageKill on whoever kills the selected controller.
-                botRevenge = not botRevenge
-                if botRevenge then
+                -- .protect              -> toggle protection for the selected controller
+                -- .protect <user/nick>  -> protect that player instead
+                local requested = (argument or ""):match("^%s*(.-)%s*$"):gsub("^@", "")
+                if requested ~= "" then
+                    local playerTarget = findCommandPlayer(requested)
+                    if not playerTarget or playerTarget == player then
+                        warn("[y0ungDare Bot] .protect: player not found. Usage: .protect [username]")
+                        return
+                    end
+                    revengeTarget = playerTarget
+                    botRevenge = true
                     startRevengeMonitoring()
+                    setShootBack(true)
+                    print("[y0ungDare Bot] .protect = ON for " .. playerTarget.Name
+                        .. ": Shoot Back (damage) + Killfeed RageKill active.")
                 else
-                    stopRevengeMonitoring()
+                    botRevenge = not botRevenge
+                    if botRevenge then
+                        revengeTarget = nil
+                        startRevengeMonitoring()
+                        setShootBack(true)
+                        print("[y0ungDare Bot] .protect = ON: Shoot Back (controller damage) + Killfeed RageKill active.")
+                    else
+                        revengeTarget = nil
+                        stopRevengeMonitoring()
+                        setShootBack(false)
+                        print("[y0ungDare Bot] .protect = OFF.")
+                    end
                 end
             elseif command == "autohvh" then
                 local target = findCommandPlayer(argument)
@@ -28837,6 +31317,7 @@ end
                 stopProtectMonitoring()
             end
             if other == botAttackTarget then botAttackTarget = nil end
+            if other == revengeTarget then revengeTarget = nil end
         end)
         -- Bot Listener movement runs every Heartbeat with no artificial follow delay.
         ydConnect(RunService.Heartbeat, function()
