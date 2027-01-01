@@ -20511,6 +20511,22 @@ do
             "<font color='#696E6B'>@M.O.K Scripts</font>：踢出玩家",
             "<font color='#696E6B'>@M.O.K Scripts</font>: Spieler kicken"
         },
+        ContactHelpNPRJokerAntiVelocityCredit = {
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-Velocity",
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-Velocidad",
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-Vitesse",
+            "<font color='#696E6B'>@NPR JOKER</font>: 速度防止",
+            "<font color='#696E6B'>@NPR JOKER</font>：防高速",
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-Geschwindigkeit"
+        },
+        ContactHelpNPRJokerAntiFlingV2Credit = {
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-Fling V2",
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-empujones V2",
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-projection V2",
+            "<font color='#696E6B'>@NPR JOKER</font>: 吹き飛ばし防止 V2",
+            "<font color='#696E6B'>@NPR JOKER</font>：防甩飞 V2",
+            "<font color='#696E6B'>@NPR JOKER</font>: Anti-Wegschleudern V2"
+        },
         ContactHelpAbout = { "- About -", "- Acerca de -", "- À propos -", "- 概要 -", "- 关于 -", "- Über das Skript -" },
         ContactHelpByline = { "By @y0ungdare", "Por @y0ungdare", "Par @y0ungdare", "制作 @y0ungdare", "作者 @y0ungdare", "Von @y0ungdare" },
         ContactHelpAboutText = { [=[I created this script because I noticed that most of the best Prison Life scripts either require a key system or are locked behind a paywall. I wanted to change that by recreating the features those scripts offer and making them completely free and accessible to everyone.
@@ -24390,6 +24406,7 @@ ydConnect(RunService.PreRender, updateC4Esp)
                                 label.TextWrapped = true
                                 label.RichText = name == "ContactHelpCreator" or name == "ContactHelpVersion" or name == "ContactHelpCompiled" or name == "ContactHelpCountry" or name == "ContactHelpCodes" or name == "ContactHelpNextUpdate" or name == "ContactHelpYouTube" or name == "ContactHelpInstagram" or name == "ContactHelpDiscord" or name == "ContactHelpChatGPT" or name == "ContactHelpTranslations" or name == "ContactHelpWallbang" or name == "ContactHelpSilentAimbot" or name == "ContactHelpTundr" or name == "ContactHelpFireRate" or name == "ContactHelpCarShield" or name == "ContactHelpMaps" or name == "ContactHelpVehicleMenu" or name == "ContactHelpVisuals" or name == "ContactHelpBotMenu" or name == "ContactHelpVisions" or name == "ContactHelpAimbotCredit" or name == "ContactHelpAutoPilotCredit" or name == "ContactHelpAutoHealCredit" or name == "ContactHelpCheatDetectorCredit" or name == "ContactHelpMeleeAuraCredit" or name == "ContactHelpMessagesCredit" or name == "ContactHelpTeamModsCredit" or name == "ContactHelpPlayerEffectsCredit" or name == "ContactHelpMovementsCredit" or name == "ContactHelpTeleportationModsCredit" or name == "ContactHelpForceKickCredit" or name == "ContactHelpAntiKickCredit"
                                 or name == "ContactHelpMOKAntiKickV2Credit" or name == "ContactHelpMOKKickPlayerCredit" or name == "ContactHelpMFCRayAntiKickV3Credit" or name == "ContactHelpMFCRayAntiKickV4Credit" or name == "ContactHelpMFCRayAntiForceKickCredit"
+                                or name == "ContactHelpNPRJokerAntiVelocityCredit" or name == "ContactHelpNPRJokerAntiFlingV2Credit"
                                 label.Text = caption
                                 label.ZIndex = 72
                                 -- All help labels use the existing language controller.
@@ -24439,6 +24456,8 @@ ydConnect(RunService.PreRender, updateC4Esp)
                             infoLabel("ContactHelpMFCRayAntiKickV3Credit", "<font color='#0000FF'>@MFC RAY</font>: Anti-Kick V3", 993, 20, false)
                             infoLabel("ContactHelpMFCRayAntiKickV4Credit", "<font color='#0000FF'>@MFC RAY</font>: Anti-Kick V4", 1015, 20, false)
                             infoLabel("ContactHelpMFCRayAntiForceKickCredit", "<font color='#0000FF'>@MFC RAY</font>: Anti-Force Kick", 1037, 20, false)
+                            infoLabel("ContactHelpNPRJokerAntiVelocityCredit", "<font color='#696E6B'>@NPR JOKER</font>: Anti-Velocity", 1059, 20, false)
+                            infoLabel("ContactHelpNPRJokerAntiFlingV2Credit", "<font color='#696E6B'>@NPR JOKER</font>: Anti-Fling V2", 1079, 20, false)
                             for _, credit in ipairs({
                                 {mfcV3, "Anti-Kick V3"},
                                 {mfcV4, "Anti-Kick V4"},
@@ -37000,6 +37019,7 @@ do
             {"KickPlayerButton",99},
             {"AntiKickToggle",119},
             {"AntiKickV2Toggle",139},
+            {"AntiFlingToggle",219},
         }
 
 
@@ -37275,6 +37295,244 @@ do
             stopAntiForceKick()
         end)
         updateAntiForceKick()
+
+        -- Anti-Fling V2: original Anti-Fling 2 code from the other script.
+        local antiFlingV2 = Instance.new("TextButton")
+        antiFlingV2.Name = "AntiFlingV2Toggle"
+        antiFlingV2.Parent = hostPage
+        antiFlingV2.Position = UDim2.fromOffset(8, 239)
+        antiFlingV2.Size = UDim2.new(1, -16, 0, 20)
+        antiFlingV2.BackgroundColor3 = Color3.fromRGB(19, 9, 49)
+        antiFlingV2.BackgroundTransparency = 0.82
+        antiFlingV2.BorderSizePixel = 0
+        antiFlingV2.AutoButtonColor = false
+        antiFlingV2.FontFace = Font.new("rbxasset://fonts/families/RobotoCondensed.json", Enum.FontWeight.SemiBold, Enum.FontStyle.Normal)
+        antiFlingV2.TextColor3 = Color3.fromRGB(1, 244, 253)
+        antiFlingV2.TextStrokeColor3 = Color3.fromRGB(10, 5, 25)
+        antiFlingV2.TextStrokeTransparency = 0.28
+        antiFlingV2.TextXAlignment = Enum.TextXAlignment.Left
+        antiFlingV2.TextYAlignment = Enum.TextYAlignment.Center
+        antiFlingV2.TextSize = 13
+        antiFlingV2.Text = "Anti-Fling V2: OFF"
+        antiFlingV2.ZIndex = 52
+
+        local af2Player = game:GetService("Players").LocalPlayer
+        local af2 = {enabled=false, modified={}, prompts={}, connections={}, container=nil}
+        local function af2Track(connection)
+            if connection then table.insert(af2.connections, connection) end
+            return connection
+        end
+        local function af2Humanoid(p)
+            local h = p and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+            return h and h.Parent and h or nil
+        end
+        local function af2WaitForRespawnReady(character)
+            if not character then return false end
+            if af2Player.Character ~= character then return false end
+            local hum = character:WaitForChild("Humanoid", 5)
+            return hum ~= nil and af2Player.Character == character
+        end
+        local function af2LocalPlayerSeated()
+            local hum = af2Humanoid(af2Player)
+            return hum ~= nil and hum.SeatPart ~= nil
+        end
+        local function af2UpdatePrompts()
+            local seated = af2LocalPlayerSeated()
+            for seat, prompt in pairs(af2.prompts) do
+                if not seat.Parent or not prompt.Parent then
+                    af2.prompts[seat] = nil
+                else
+                    prompt.Enabled = not seated and not seat.Occupant
+                end
+            end
+        end
+        local function af2ModifyPart(part)
+            if not af2.enabled or not part:IsA("BasePart") or part.CollisionGroup == "Wheels" then return end
+            if not af2.modified[part] then
+                af2.modified[part] = {CanCollide=part.CanCollide, CanTouch=part.CanTouch}
+            end
+            if (part:IsA("Seat") or part:IsA("VehicleSeat")) and part.Name == part.ClassName and not af2.prompts[part] then
+                local prompt = Instance.new("ProximityPrompt")
+                prompt.Name = "JokerGG_AntiFling2Prompt"
+                prompt.ActionText = "Enter"
+                prompt.Enabled = not af2LocalPlayerSeated() and not part.Occupant
+                prompt.MaxActivationDistance = 10
+                prompt.RequiresLineOfSight = false
+                prompt.Parent = part
+                af2.prompts[part] = prompt
+                af2Track(part:GetPropertyChangedSignal("Occupant"):Connect(af2UpdatePrompts))
+                af2Track(prompt.Triggered:Connect(function()
+                    if not af2.enabled or not part.Parent or part.Occupant then return end
+                    local hum = af2Humanoid(af2Player)
+                    if hum and hum.Health > 0 and not hum.SeatPart then
+                        part:Sit(hum)
+                    end
+                end))
+            end
+            part.CanCollide = false
+            part.CanTouch = false
+        end
+        local function af2BindCharacter(character)
+            task.spawn(function()
+                if not af2WaitForRespawnReady(character) then return end
+                local hum = character and character:WaitForChild("Humanoid", 5)
+                if not af2.enabled or not hum then return end
+                af2Track(hum:GetPropertyChangedSignal("SeatPart"):Connect(af2UpdatePrompts))
+                af2UpdatePrompts()
+            end)
+        end
+        local function af2Enable()
+            if af2.enabled then return end
+            local container = workspace:FindFirstChild("CarContainer")
+            if not container then error("CarContainer not found", 0) end
+            af2.enabled = true
+            af2.container = container
+            af2Track(container.DescendantAdded:Connect(af2ModifyPart))
+            af2Track(af2Player.CharacterAdded:Connect(af2BindCharacter))
+            for _, part in ipairs(container:GetDescendants()) do
+                af2ModifyPart(part)
+            end
+            if af2Player.Character then af2BindCharacter(af2Player.Character) end
+            af2UpdatePrompts()
+        end
+        local function af2Disable()
+            if not af2.enabled and #af2.connections == 0 then return end
+            af2.enabled = false
+            for _, connection in ipairs(af2.connections) do
+                pcall(function() connection:Disconnect() end)
+            end
+            table.clear(af2.connections)
+            for _, prompt in pairs(af2.prompts) do
+                pcall(function() prompt:Destroy() end)
+            end
+            table.clear(af2.prompts)
+            for part, original in pairs(af2.modified) do
+                if part and part.Parent then
+                    pcall(function()
+                        part.CanCollide = original.CanCollide
+                        part.CanTouch = original.CanTouch
+                    end)
+                end
+            end
+            table.clear(af2.modified)
+            af2.container = nil
+        end
+
+        local antiFlingV2Enabled = false
+        local function updateAntiFlingV2()
+            antiFlingV2.Text = antiFlingV2Enabled and "Anti-Fling V2: ON" or "Anti-Fling V2: OFF"
+        end
+        local function setAntiFlingV2(value)
+            value = value == true
+            if value then
+                local ok, err = pcall(af2Enable)
+                if not ok then
+                    pcall(af2Disable)
+                    antiFlingV2Enabled = false
+                    updateAntiFlingV2()
+                    warn("[y0ungDare] Anti-Fling V2: " .. tostring(err))
+                    return
+                end
+            else
+                pcall(af2Disable)
+            end
+            antiFlingV2Enabled = value
+            updateAntiFlingV2()
+        end
+        ydPreset.bindTracked("anti_fling_v2", antiFlingV2, antiFlingV2.Activated, function()
+            setAntiFlingV2(not antiFlingV2Enabled)
+        end)
+        ydPreset.choice("anti_fling_v2", function() return antiFlingV2Enabled end, setAntiFlingV2)
+        antiFlingV2.Destroying:Connect(function()
+            antiFlingV2Enabled = false
+            pcall(af2Disable)
+        end)
+        updateAntiFlingV2()
+
+        -- Anti-Velocity: original anti-velocity code from the other script.
+        local antiVelocity = Instance.new("TextButton")
+        antiVelocity.Name = "AntiVelocityToggle"
+        antiVelocity.Parent = hostPage
+        antiVelocity.Position = UDim2.fromOffset(8, 259)
+        antiVelocity.Size = UDim2.new(1, -16, 0, 20)
+        antiVelocity.BackgroundColor3 = Color3.fromRGB(19, 9, 49)
+        antiVelocity.BackgroundTransparency = 0.82
+        antiVelocity.BorderSizePixel = 0
+        antiVelocity.AutoButtonColor = false
+        antiVelocity.FontFace = Font.new("rbxasset://fonts/families/RobotoCondensed.json", Enum.FontWeight.SemiBold, Enum.FontStyle.Normal)
+        antiVelocity.TextColor3 = Color3.fromRGB(1, 244, 253)
+        antiVelocity.TextStrokeColor3 = Color3.fromRGB(10, 5, 25)
+        antiVelocity.TextStrokeTransparency = 0.28
+        antiVelocity.TextXAlignment = Enum.TextXAlignment.Left
+        antiVelocity.TextYAlignment = Enum.TextYAlignment.Center
+        antiVelocity.TextSize = 13
+        antiVelocity.Text = "Anti-Velocity: OFF"
+        antiVelocity.ZIndex = 52
+
+        local avPlayer = game:GetService("Players").LocalPlayer
+        local avRunService = game:GetService("RunService")
+        local avConfig = {
+            velocityThreshold = 50,
+            voidThreshold = 1,
+        }
+        local avEnabled = false
+        local avLastSafe, avLastCharacter
+        local function avStopVelocity(root)
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+        local function avCharacterParts()
+            local character = avPlayer.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local hum = character and character:FindFirstChildOfClass("Humanoid")
+            if character ~= avLastCharacter then
+                avLastCharacter = character
+                avLastSafe = nil
+            end
+            return character, root, hum
+        end
+        local function avSetWalkSpeed(speed)
+            local char = avPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum then hum.WalkSpeed = speed end
+        end
+        local function updateAntiVelocity()
+            antiVelocity.Text = avEnabled and "Anti-Velocity: ON" or "Anti-Velocity: OFF"
+        end
+        local function setAntiVelocity(value)
+            avEnabled = value == true
+            avLastSafe = nil
+            avSetWalkSpeed(avEnabled and 43 or 51)
+            updateAntiVelocity()
+        end
+        local avConnection
+        avConnection = avRunService.Heartbeat:Connect(function()
+            if not antiVelocity.Parent then
+                avConnection:Disconnect()
+                return
+            end
+            if not avEnabled then return end
+            local char, root, hum = avCharacterParts()
+            if not root or not hum or hum.Health <= 0 then avLastSafe = nil; return end
+            if hum.SeatPart then
+                avLastSafe = nil
+            elseif root.AssemblyLinearVelocity.Magnitude > avConfig.velocityThreshold then
+                avStopVelocity(root)
+                if avLastSafe then root.CFrame = avLastSafe; avStopVelocity(root) end
+            elseif root.Position.Y >= avConfig.voidThreshold then
+                avLastSafe = root.CFrame
+            end
+        end)
+        ydPreset.bindTracked("anti_velocity", antiVelocity, antiVelocity.Activated, function()
+            setAntiVelocity(not avEnabled)
+        end)
+        ydPreset.choice("anti_velocity", function() return avEnabled end, setAntiVelocity)
+        antiVelocity.Destroying:Connect(function()
+            if avEnabled then avSetWalkSpeed(51) end
+            avEnabled = false
+            avLastSafe = nil
+        end)
+        updateAntiVelocity()
 
 
         ydConnect(LanguageToggle:GetPropertyChangedSignal("Text"), function()
