@@ -19643,43 +19643,63 @@ do
         end
         button.Position = UDim2.fromOffset(8, lastY + 20)
 
+        -- Original anti-arrest.lua code.
+        -- Team refs
         local team = {
             Neutral = Teams:FindFirstChild("Neutral") or Teams:FindFirstChild("Civilian"),
             Inmates = Teams:FindFirstChild("Inmates"),
             Guards = Teams:FindFirstChild("Guards"),
             Criminals = Teams:FindFirstChild("Criminals")
         }
-        local antiarrest = false
-        local generation = 0
 
+        -- State
+        local antiarrest = false
+
+        -- Helpers
         local function notify(title, text, duration)
             pcall(function()
-                StarterGui:SetCore("SendNotification", {Title = title or "AntiArrest", Text = text or "", Duration = duration or 3})
+                StarterGui:SetCore("SendNotification", {
+                    Title = title or "AntiArrest",
+                    Text = text or "",
+                    Duration = duration or 3
+                })
             end)
         end
+
         local function getch()
-            if localp.Character then return localp.Character end
+            if localp.Character then
+                return localp.Character
+            end
             repeat task.wait(0.1) until localp.Character
             return localp.Character
         end
+
         local function gethm()
             local ch = getch()
-            if ch:FindFirstChildOfClass("Humanoid") then return ch:FindFirstChildOfClass("Humanoid") end
+            if ch:FindFirstChildOfClass("Humanoid") then
+                return ch:FindFirstChildOfClass("Humanoid")
+            end
             repeat task.wait() until ch:FindFirstChildOfClass("Humanoid")
             return ch:FindFirstChildOfClass("Humanoid")
         end
+
         local function gethp()
             local ch = getch()
-            if ch:FindFirstChild("HumanoidRootPart") then return ch:FindFirstChild("HumanoidRootPart") end
+            if ch:FindFirstChild("HumanoidRootPart") then
+                return ch:FindFirstChild("HumanoidRootPart")
+            end
             repeat task.wait() until ch:FindFirstChild("HumanoidRootPart")
             return ch:FindFirstChild("HumanoidRootPart")
         end
+
         local function crim2()
             local hp = gethp()
             if not hp then return end
-            hp.CFrame = CFrame.new(-975, 108, 2071)
+            local cf = CFrame.new(-975, 108, 2071)
+            hp.CFrame = cf
             repeat task.wait() until localp.Team and localp.Team.Name == "Criminals"
         end
+
         local function change(teamn)
             if teamn == "Inmates" then
                 repeat
@@ -19704,61 +19724,73 @@ do
                 repeat task.wait() until not (getch() and getch():FindFirstChild("ForceField"))
             end
         end
-        local function updateButton()
-            button.Text = antiarrest and "Anti-Arrest: ON" or "Anti-Arrest: OFF"
-        end
+
+        -- Main
         local function antirr()
             if antiarrest then return end
             antiarrest = true
-            generation += 1
-            local myGeneration = generation
-            updateButton()
+
             task.spawn(function()
-                while antiarrest and generation == myGeneration and button.Parent do
+                while antiarrest do
                     local hm = gethm()
                     if hm then
                         local anim = "rbxassetid://287112271"
                         for _, v in pairs(hm:GetPlayingAnimationTracks()) do
                             if v.Animation and v.Animation.AnimationId == anim then
                                 local ogt = localp.Team and localp.Team.Name or "Inmates"
-                                local hp0 = gethp()
-                                local ogc = hp0 and hp0.CFrame
+                                local ogc = gethp().CFrame
                                 change(ogt)
                                 repeat task.wait() until getch() and getch():FindFirstChild("HumanoidRootPart")
                                 task.wait(0.1)
                                 local hp = gethp()
-                                if hp and ogc then hp.CFrame = ogc end
+                                if hp then
+                                    hp.CFrame = ogc
+                                end
                             end
                         end
                     end
                     task.wait()
                 end
             end)
+
+            notify("AntiArrest", "Enabled", 3)
         end
+
         local function stopantirr()
             if not antiarrest then return end
             antiarrest = false
-            generation += 1
-            updateButton()
+            notify("AntiArrest", "Disabled", 3)
         end
 
+        -- Expose
         getgenv().antirr = antirr
         getgenv().stopantirr = stopantirr
         getgenv().antiarrest = antirr
         getgenv().stopantiarrest = stopantirr
         getgenv().antiarrestbool = function() return antiarrest end
 
+        print("[AntiArrest] Loaded. Call antirr() / stopantirr()")
+
+        local function updateButton()
+            button.Text = antiarrest and "Anti-Arrest: ON" or "Anti-Arrest: OFF"
+        end
+
         ydPreset.bind("anti_arrest", button, button.Activated, function()
             if antiarrest then stopantirr() else antirr() end
+            updateButton()
         end)
         button.Parent = page -- parent last so localization/sound observers register the final control
         page.Destroying:Connect(function()
             antiarrest = false
-            generation += 1
+        end)
+        task.spawn(function()
+            while button.Parent do
+                updateButton()
+                task.wait(0.25)
+            end
         end)
     end
 end
-
 -- Anti-Fling: integrated Main Mods toggle (no separate ScreenGui).
 do
     local Players = game:GetService("Players")
